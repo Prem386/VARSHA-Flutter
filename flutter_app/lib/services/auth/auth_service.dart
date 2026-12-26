@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart' hide AuthApiException;
+
 import '../../core/config/app_config.dart';
 import '../../core/config/supabase_config.dart';
 import '../../core/errors/app_exceptions.dart';
@@ -17,10 +19,8 @@ class AuthService {
   /// Shared application-level instance.
   static final AuthService shared = AuthService();
 
-  AuthService({
-    this._authClient,
-    http.Client? httpClient,
-  }) : _httpClient = httpClient ?? http.Client();
+  AuthService({this._authClient, http.Client? httpClient})
+    : _httpClient = httpClient ?? http.Client();
 
   GoTrueClient? get _auth {
     if (_authClient != null) return _authClient;
@@ -61,7 +61,11 @@ class AuthService {
   }) async {
     final auth = _requireAuth();
     try {
-      return await auth.signUp(email: email.trim(), password: password);
+      return await auth.signUp(
+        email: email.trim(),
+        password: password,
+        emailRedirectTo: 'com.varsha.app://login-callback',
+      );
     } on AuthException catch (e) {
       throw AuthApiException(
         _safeMessage(e.message, 'Unable to create account.'),
@@ -124,8 +128,10 @@ class AuthService {
       throw const AuthApiException('Authentication required.', 401);
     }
 
-    final baseUrl =
-        (customBaseUrl ?? AppConfig.apiBaseUrl).replaceAll(RegExp(r'/+$'), '');
+    final baseUrl = (customBaseUrl ?? AppConfig.apiBaseUrl).replaceAll(
+      RegExp(r'/+$'),
+      '',
+    );
     final uri = Uri.parse('$baseUrl/api/v1/auth/me');
 
     http.Response response;
@@ -147,10 +153,7 @@ class AuthService {
       );
     }
     if (response.statusCode == 503) {
-      throw const AuthApiException(
-        'Authentication service unavailable.',
-        503,
-      );
+      throw const AuthApiException('Authentication service unavailable.', 503);
     }
     if (response.statusCode != 200) {
       throw AuthApiException(
@@ -166,7 +169,9 @@ class AuthService {
       }
       return AuthenticatedUser.fromJson(decoded);
     } catch (_) {
-      throw const AuthApiException('Unexpected authentication response format.');
+      throw const AuthApiException(
+        'Unexpected authentication response format.',
+      );
     }
   }
 
