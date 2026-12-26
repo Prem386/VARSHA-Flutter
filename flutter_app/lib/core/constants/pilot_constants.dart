@@ -11,11 +11,11 @@ class PilotConstants {
   static const LatLng naviMumbaiCenter = LatLng(19.0330, 73.0297);
   static const double defaultZoom = 12.0;
 
-  // Pilot region geographic bounding box (matches FastAPI grid)
-  static const double minLat = 18.95;
-  static const double maxLat = 19.20;
-  static const double minLon = 72.95;
-  static const double maxLon = 73.15;
+  // Pilot region geographic bounding box (matches FastAPI NAVI_MUMBAI_BOUNDS)
+  static const double minLat = 18.85;
+  static const double maxLat = 19.30;
+  static const double minLon = 72.80;
+  static const double maxLon = 73.25;
 
   // OpenStreetMap tile layer parameters
   static const String osmTileUrl = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';

@@ -1,8 +1,8 @@
 """Application configuration and environment settings."""
 import json
 from pathlib import Path
-from typing import List, Optional, Union
-from pydantic import field_validator
+from typing import List, Optional, Self, Union
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _CONFIG_DIR = Path(__file__).resolve().parent
@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     WEATHER_SUPPORTED_REGION: str = "navi_mumbai"
     WEATHER_MAX_CELL_DISTANCE_KM: float = 15.0  # Maximum permitted Haversine distance from nearest pilot station
 
+    # PostgreSQL + PostGIS community hazard database settings
+    # Supported asyncpg schemes: postgresql:// or postgres:// (not SQLAlchemy's postgresql+asyncpg://).
+    DATABASE_URL: Optional[str] = None
+    DB_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    DB_COMMAND_TIMEOUT_SECONDS: float = 15.0
+    DB_POOL_MIN_SIZE: int = 1
+    DB_POOL_MAX_SIZE: int = 10
+
     # Geoapify place search settings
     GEOAPIFY_API_KEY: Optional[str] = None
     GEOAPIFY_BASE_URL: str = "https://api.geoapify.com/v1/geocode/autocomplete"
@@ -91,6 +99,22 @@ class Settings(BaseSettings):
             if norm and norm not in cleaned:
                 cleaned.append(norm)
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_db_settings(self) -> Self:
+        if self.DB_POOL_MIN_SIZE < 0:
+            raise ValueError("DB_POOL_MIN_SIZE must be >= 0")
+        if self.DB_POOL_MAX_SIZE < 1:
+            raise ValueError("DB_POOL_MAX_SIZE must be >= 1")
+        if self.DB_POOL_MIN_SIZE > self.DB_POOL_MAX_SIZE:
+            raise ValueError("DB_POOL_MIN_SIZE must be <= DB_POOL_MAX_SIZE")
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            dsn = self.DATABASE_URL.strip()
+            if not dsn.startswith(("postgresql://", "postgres://")):
+                raise ValueError(
+                    "DATABASE_URL must use postgresql:// or postgres:// scheme for asyncpg"
+                )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=[

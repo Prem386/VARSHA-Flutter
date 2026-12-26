@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.api.routes import health, alerts, rainfall, places
 from app.services.weather.redis_client import weather_redis_client
 from app.services.weather.scheduler import weather_scheduler
+from app.db.client import db_client
 
 
 @asynccontextmanager
@@ -14,16 +15,22 @@ async def lifespan(app: FastAPI):
     # 1. Initialize Redis connection pool
     await weather_redis_client.init_pool(settings.REDIS_URL)
 
-    # 2. Start scheduled weather ingestion background task
+    # 2. Initialize PostgreSQL/PostGIS pool (non-fatal if unconfigured or unavailable)
+    await db_client.init_pool(settings.DATABASE_URL)
+
+    # 3. Start scheduled weather ingestion background task
     if settings.WEATHER_SCHEDULER_ENABLED:
         await weather_scheduler.start()
 
     yield
 
-    # 3. Gracefully stop background scheduler
+    # 4. Gracefully stop background scheduler
     await weather_scheduler.stop()
 
-    # 4. Disconnect Redis pool
+    # 5. Close PostgreSQL/PostGIS pool
+    await db_client.close()
+
+    # 6. Disconnect Redis pool
     await weather_redis_client.close()
 
 
