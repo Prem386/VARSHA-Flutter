@@ -138,7 +138,8 @@ def test_init_pool_unconfigured_is_graceful():
     assert client.is_available is False
     assert asyncio.run(client.ping()) is False
 
-    asyncio.run(client.init_pool(None))
+    with mock.patch("app.db.client.settings.DATABASE_URL", None):
+        asyncio.run(client.init_pool(None))
     assert client.is_available is False
 
 
