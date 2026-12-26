@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from typing import List, Optional, Self, Union
+from urllib.parse import urlsplit
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -59,6 +60,14 @@ class Settings(BaseSettings):
     DB_POOL_MIN_SIZE: int = 1
     DB_POOL_MAX_SIZE: int = 10
 
+    # Supabase Auth JWT verification settings
+    # JWKS URL derived as {SUPABASE_URL}/auth/v1/.well-known/jwks.json
+    # Issuer derived as {SUPABASE_URL}/auth/v1
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_JWT_AUDIENCE: str = "authenticated"
+    SUPABASE_JWKS_CACHE_TTL_SECONDS: int = 3600
+    SUPABASE_JWKS_TIMEOUT_SECONDS: float = 5.0
+
     # Geoapify place search settings
     GEOAPIFY_API_KEY: Optional[str] = None
     GEOAPIFY_BASE_URL: str = "https://api.geoapify.com/v1/geocode/autocomplete"
@@ -99,6 +108,50 @@ class Settings(BaseSettings):
             if norm and norm not in cleaned:
                 cleaned.append(norm)
         return cleaned
+
+    @property
+    def supabase_auth_issuer(self) -> Optional[str]:
+        if not self.SUPABASE_URL:
+            return None
+        return f"{self.SUPABASE_URL}/auth/v1"
+
+    @property
+    def supabase_jwks_url(self) -> Optional[str]:
+        if not self.SUPABASE_URL:
+            return None
+        return f"{self.SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+
+    @field_validator("SUPABASE_URL", mode="after")
+    @classmethod
+    def normalize_supabase_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().rstrip("/")
+        if not cleaned:
+            return None
+        parts = urlsplit(cleaned)
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError(
+                "SUPABASE_URL must be a valid https:// URL without credentials, query, or fragment"
+            )
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_auth_settings(self) -> Self:
+        if not self.SUPABASE_JWT_AUDIENCE or not self.SUPABASE_JWT_AUDIENCE.strip():
+            raise ValueError("SUPABASE_JWT_AUDIENCE must not be empty")
+        if self.SUPABASE_JWKS_CACHE_TTL_SECONDS <= 0:
+            raise ValueError("SUPABASE_JWKS_CACHE_TTL_SECONDS must be > 0")
+        if self.SUPABASE_JWKS_TIMEOUT_SECONDS <= 0:
+            raise ValueError("SUPABASE_JWKS_TIMEOUT_SECONDS must be > 0")
+        return self
 
     @model_validator(mode="after")
     def validate_db_settings(self) -> Self:
