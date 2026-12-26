@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/constants/app_colors.dart';
 import '../../models/alert.dart';
 import '../../models/weather.dart';
+import '../../services/auth/auth_service.dart';
 import '../../services/routing/osrm_service.dart';
 import '../../services/weather/weather_service.dart';
 import '../map/map_screen.dart';
@@ -15,6 +16,7 @@ import 'persistent_disclaimer.dart';
 class MainNavigationShell extends StatefulWidget {
   final WeatherService? weatherService;
   final OsrmService? osrmService;
+  final AuthService? authService;
   final int initialIndex;
   final int initialWeatherTabIndex;
 
@@ -22,6 +24,7 @@ class MainNavigationShell extends StatefulWidget {
     super.key,
     this.weatherService,
     this.osrmService,
+    this.authService,
     this.initialIndex = 0,
     this.initialWeatherTabIndex = 0,
   });
@@ -123,6 +126,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
             MapScreen(
               weatherService: _weatherService,
               osrmService: _osrmService,
+              authService: widget.authService,
               showBottomDisclaimer: false,
               autoFetch: false,
               initialRainfall: _rainfallData,

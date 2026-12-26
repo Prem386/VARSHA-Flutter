@@ -24,6 +24,13 @@ class RoutingException extends AppException {
   const RoutingException(super.message, [super.statusCode]);
 }
 
+/// Authentication and identity verification exception (Supabase Auth / /api/v1/auth/me).
+///
+/// Messages must never include access tokens, refresh tokens, or session contents.
+class AuthApiException extends AppException {
+  const AuthApiException(super.message, [super.statusCode]);
+}
+
 /// Location permission or sensor exception.
 class LocationException extends AppException {
   const LocationException(super.message, [super.statusCode]);

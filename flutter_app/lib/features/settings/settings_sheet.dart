@@ -1,19 +1,36 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' hide AuthApiException;
 import '../../core/config/app_config.dart';
 import '../../core/constants/app_colors.dart';
+import '../../core/errors/app_exceptions.dart';
+import '../../services/auth/auth_service.dart';
 import '../../services/weather/weather_service.dart';
+import '../auth/auth_screen.dart';
 
 class SettingsSheet extends StatefulWidget {
   final VoidCallback onConfigChanged;
+  final AuthService? authService;
 
-  const SettingsSheet({super.key, required this.onConfigChanged});
+  const SettingsSheet({
+    super.key,
+    required this.onConfigChanged,
+    this.authService,
+  });
 
-  static void show(BuildContext context, {required VoidCallback onConfigChanged}) {
+  static void show(
+    BuildContext context, {
+    required VoidCallback onConfigChanged,
+    AuthService? authService,
+  }) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (context) => SettingsSheet(onConfigChanged: onConfigChanged),
+      builder: (context) => SettingsSheet(
+        onConfigChanged: onConfigChanged,
+        authService: authService,
+      ),
     );
   }
 
@@ -24,23 +41,228 @@ class SettingsSheet extends StatefulWidget {
 class _SettingsSheetState extends State<SettingsSheet> {
   late final TextEditingController _apiController;
   late final TextEditingController _osrmController;
+  late final AuthService _authService;
+  StreamSubscription<AuthState>? _authSubscription;
+
   bool _isCheckingHealth = false;
   String? _healthStatus;
   bool _isHealthOk = false;
+
+  bool _isVerifyingSession = false;
+  bool _isSigningOut = false;
+  String? _verifyStatus;
+  bool _isVerifyOk = false;
 
   @override
   void initState() {
     super.initState();
     _apiController = TextEditingController(text: AppConfig.apiBaseUrl);
     _osrmController = TextEditingController(text: AppConfig.osrmRouterUrl);
+    _authService = widget.authService ?? AuthService.shared;
+    _authSubscription = _authService.authStateChanges.listen((_) {
+      if (!mounted) return;
+      setState(() {
+        _verifyStatus = null;
+        _isVerifyOk = false;
+      });
+    });
     _checkHealth();
   }
 
   @override
   void dispose() {
+    _authSubscription?.cancel();
     _apiController.dispose();
     _osrmController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openAuthScreen() async {
+    await AuthScreen.show(context, authService: _authService);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _verifyBackendSession() async {
+    setState(() {
+      _isVerifyingSession = true;
+      _verifyStatus = null;
+    });
+    try {
+      final user = await _authService.verifySessionWithBackend(
+        customBaseUrl: _apiController.text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _isVerifyingSession = false;
+        _isVerifyOk = true;
+        _verifyStatus =
+            'Verified (/api/v1/auth/me): ${user.email ?? user.userId}';
+      });
+    } on AuthApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isVerifyingSession = false;
+        _isVerifyOk = false;
+        _verifyStatus = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isVerifyingSession = false;
+        _isVerifyOk = false;
+        _verifyStatus = 'Unable to verify backend session.';
+      });
+    }
+  }
+
+  Future<void> _signOut() async {
+    setState(() {
+      _isSigningOut = true;
+      _verifyStatus = null;
+    });
+    try {
+      await _authService.signOut();
+      if (!mounted) return;
+      setState(() {
+        _isSigningOut = false;
+        _isVerifyOk = false;
+      });
+    } on AuthApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSigningOut = false;
+        _isVerifyOk = false;
+        _verifyStatus = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isSigningOut = false;
+        _isVerifyOk = false;
+        _verifyStatus = 'Unable to sign out.';
+      });
+    }
+  }
+
+  Widget _buildAccountSection() {
+    final isSignedIn = _authService.isAuthenticated;
+    final email = _authService.currentUser?.email;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.background,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isSignedIn ? Icons.verified_user_outlined : Icons.person_outline,
+                size: 18,
+                color: isSignedIn ? AppColors.riskNone : AppColors.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Account',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      isSignedIn ? (email ?? 'Signed in') : 'Not signed in',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (_verifyStatus != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: (_isVerifyOk ? AppColors.riskNone : AppColors.riskHigh)
+                    .withAlpha(26),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: (_isVerifyOk ? AppColors.riskNone : AppColors.riskHigh)
+                      .withAlpha(77),
+                ),
+              ),
+              child: Text(
+                _verifyStatus!,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: _isVerifyOk ? AppColors.riskNone : AppColors.riskHigh,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          if (!isSignedIn)
+            OutlinedButton(
+              key: const Key('settings_open_auth_button'),
+              onPressed: _openAuthScreen,
+              child: const Text('Sign In / Create Account'),
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    key: const Key('settings_verify_session_button'),
+                    onPressed: _isVerifyingSession ? null : _verifyBackendSession,
+                    child: _isVerifyingSession
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text(
+                            'Verify Session',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton(
+                    key: const Key('settings_sign_out_button'),
+                    onPressed: _isSigningOut ? null : _signOut,
+                    child: _isSigningOut
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text(
+                            'Sign Out',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _checkHealth() async {
@@ -145,6 +367,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
               ],
             ),
+
+            const SizedBox(height: 16),
+
+            _buildAccountSection(),
 
             const SizedBox(height: 16),
 

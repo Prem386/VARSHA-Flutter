@@ -12,6 +12,7 @@ import '../../models/risk_assessment.dart';
 import '../../models/route.dart';
 import '../../models/scenario.dart';
 import '../../models/weather.dart';
+import '../../services/auth/auth_service.dart';
 import '../../services/routing/osrm_service.dart';
 import '../../services/routing/route_risk_scoring.dart';
 import '../../services/weather/weather_service.dart';
@@ -34,6 +35,7 @@ import 'route_polyline_layer.dart';
 class MapScreen extends StatefulWidget {
   final WeatherService? weatherService;
   final OsrmService? osrmService;
+  final AuthService? authService;
   final bool showBottomDisclaimer;
   final bool autoFetch;
   final void Function(int initialTab)? onNavigateToWeather;
@@ -46,6 +48,7 @@ class MapScreen extends StatefulWidget {
     super.key,
     this.weatherService,
     this.osrmService,
+    this.authService,
     this.showBottomDisclaimer = true,
     this.autoFetch = true,
     this.onNavigateToWeather,
@@ -612,6 +615,7 @@ class _MapScreenState extends State<MapScreen> {
                       onOpenSettings: () {
                         SettingsSheet.show(
                           context,
+                          authService: widget.authService,
                           onConfigChanged: () {
                             _loadStatusData();
                             if (_origin != null && _destination != null) {
