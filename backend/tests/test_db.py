@@ -282,7 +282,7 @@ def test_migrations_file_and_runner_idempotent_with_advisory_lock():
     assert "001_initial_community_hazards.sql" in first
     assert any("pg_advisory_lock" in q and a == (MIGRATION_ADVISORY_LOCK_ID,) for q, a in fake_conn.executed)
     assert any("pg_advisory_unlock" in q and a == (MIGRATION_ADVISORY_LOCK_ID,) for q, a in fake_conn.executed)
-    assert fake_conn.tx_committed == 1
+    assert fake_conn.tx_committed == len(files)
     assert fake_conn.tx_rolled_back == 0
 
     second = asyncio.run(apply_migrations(fake_conn, MIGRATIONS_DIR))

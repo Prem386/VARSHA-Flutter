@@ -35,3 +35,8 @@ class AuthApiException extends AppException {
 class LocationException extends AppException {
   const LocationException(super.message, [super.statusCode]);
 }
+
+/// Community hazard reporting API exception (FastAPI /api/v1/hazards).
+class HazardApiException extends AppException {
+  const HazardApiException(super.message, [super.statusCode]);
+}

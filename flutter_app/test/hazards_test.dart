@@ -1,0 +1,1060 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' hide AuthApiException;
+import 'package:varsha_flutter/core/config/app_config.dart';
+import 'package:varsha_flutter/core/errors/app_exceptions.dart';
+import 'package:varsha_flutter/features/hazards/hazard_details_sheet.dart';
+import 'package:varsha_flutter/features/hazards/hazard_report_sheet.dart';
+import 'package:varsha_flutter/features/map/community_hazard_markers_layer.dart';
+import 'package:varsha_flutter/features/map/map_screen.dart';
+import 'package:varsha_flutter/models/hazard.dart';
+import 'package:varsha_flutter/services/auth/auth_service.dart';
+import 'package:varsha_flutter/services/hazards/hazard_service.dart';
+import 'package:varsha_flutter/services/location/location_service.dart';
+
+const _testBaseUrl = 'https://api.example.test';
+const _testToken = 'test-jwt-token-xyz';
+const _testReportId = '550e8400-e29b-41d4-a716-446655440000';
+
+class _FakeAuthService extends Fake implements AuthService {
+  bool signedIn;
+  String? userId;
+  _FakeAuthService({this.signedIn = true, this.userId = 'user-a'});
+
+  @override
+  bool get isAuthenticated => signedIn;
+
+  @override
+  Stream<AuthState> get authStateChanges => const Stream<AuthState>.empty();
+
+  @override
+  String? get accessToken => signedIn ? _testToken : null;
+
+  @override
+  Map<String, String> authHeaders() => {
+    'Accept': 'application/json',
+    if (signedIn) 'Authorization': 'Bearer $_testToken',
+  };
+
+  @override
+  User? get currentUser => (signedIn && userId != null)
+      ? User(
+          id: userId!,
+          appMetadata: const {},
+          userMetadata: const {},
+          aud: 'authenticated',
+          createdAt: '2026-01-01T00:00:00Z',
+        )
+      : null;
+}
+
+class _FakeHazardService extends Fake implements HazardService {
+  final Future<List<CommunityHazardReport>> Function(double lat, double lon)
+  onFetch;
+  final Future<CommunityHazardReport> Function(HazardCreateRequest req)?
+  onCreate;
+
+  _FakeHazardService({required this.onFetch, this.onCreate});
+
+  @override
+  Future<List<CommunityHazardReport>> fetchNearbyHazards({
+    required double latitude,
+    required double longitude,
+    double radiusMeters = 5000,
+    int limit = 50,
+    String? customBaseUrl,
+  }) => onFetch(latitude, longitude);
+
+  @override
+  Future<CommunityHazardReport> createHazard(
+    HazardCreateRequest request, {
+    String? customBaseUrl,
+  }) {
+    if (onCreate != null) return onCreate!(request);
+    throw UnimplementedError();
+  }
+
+  @override
+  bool isLikelyOwned(String reportId) => false;
+}
+
+class _FakeLocationService extends Fake implements LocationService {
+  LatLng location;
+  _FakeLocationService(this.location);
+
+  @override
+  Future<LatLng> getCurrentLocation() async => location;
+}
+
+CommunityHazardReport _sampleReport({
+  String id = _testReportId,
+  HazardStatus status = HazardStatus.active,
+  HazardSeverity severity = HazardSeverity.high,
+}) {
+  return CommunityHazardReport(
+    id: id,
+    hazardType: HazardType.floodedUnderpass,
+    severity: severity,
+    status: status,
+    description: 'Water up to bumper height',
+    coordinates: const LatLng(19.0771, 72.9986),
+    createdAt: DateTime.parse('2026-07-15T08:30:00Z'),
+  );
+}
+
+Map<String, dynamic> _sampleReportJson({
+  String id = _testReportId,
+  String status = 'active',
+}) => {
+  'id': id,
+  'hazard_type': 'flooded_underpass',
+  'severity': 'high',
+  'status': status,
+  'description': 'Water up to bumper height',
+  'latitude': 19.0771,
+  'longitude': 72.9986,
+  'created_at': '2026-07-15T08:30:00Z',
+  'expires_at': null,
+};
+
+void main() {
+  group('Hazard models', () {
+    test('CommunityHazardReport round-trips JSON cleanly', () {
+      final report = CommunityHazardReport.fromJson(_sampleReportJson());
+      expect(report.id, _testReportId);
+      expect(report.hazardType, HazardType.floodedUnderpass);
+      expect(report.severity, HazardSeverity.high);
+      expect(report.status, HazardStatus.active);
+      expect(report.coordinates.latitude, 19.0771);
+      expect(report.coordinates.longitude, 72.9986);
+
+      final json = report.toJson();
+      expect(json['hazard_type'], 'flooded_underpass');
+      expect(json['severity'], 'high');
+      expect(json['status'], 'active');
+    });
+
+    test('HazardCreateRequest trims description and uses snake_case type', () {
+      const req = HazardCreateRequest(
+        hazardType: HazardType.trafficObstruction,
+        severity: HazardSeverity.low,
+        latitude: 19.0330,
+        longitude: 73.0297,
+        description: '  Fallen branch  ',
+      );
+      expect(req.toJson(), {
+        'hazard_type': 'traffic_obstruction',
+        'severity': 'low',
+        'latitude': 19.0330,
+        'longitude': 73.0297,
+        'description': 'Fallen branch',
+      });
+    });
+
+    test('Vote, status, and history responses parse backend payloads', () {
+      final vote = HazardVoteResponse.fromJson({
+        'report_id': _testReportId,
+        'current_user_vote': 'confirm',
+        'confirmation_count': 3,
+        'clearing_count': 1,
+        'status': 'active',
+      });
+      expect(vote.currentUserVote, HazardVoteType.confirm);
+      expect(vote.confirmationCount, 3);
+      expect(vote.clearingCount, 1);
+
+      final status = HazardStatusUpdateResponse.fromJson({
+        'report_id': _testReportId,
+        'previous_status': 'active',
+        'status': 'resolved',
+        'updated_at': '2026-07-15T10:00:00Z',
+      });
+      expect(status.previousStatus, HazardStatus.active);
+      expect(status.status, HazardStatus.resolved);
+
+      final history = HazardStatusHistoryResponse.fromJson({
+        'report_id': _testReportId,
+        'total': 1,
+        'history': [
+          {
+            'id': 'hist-1',
+            'from_status': 'active',
+            'to_status': 'resolved',
+            'changed_by': 'user-1',
+            'reason': 'Cleared',
+            'changed_at': '2026-07-15T10:00:00Z',
+          },
+        ],
+      });
+      expect(history.total, 1);
+      expect(history.history.first.reason, 'Cleared');
+    });
+  });
+
+  group('HazardService', () {
+    test('fetchNearbyHazards sends expected query parameters', () async {
+      late Uri capturedUri;
+      final client = MockClient((req) async {
+        capturedUri = req.url;
+        return http.Response(
+          jsonEncode({'total': 1, 'hazards': [_sampleReportJson()]}),
+          200,
+        );
+      });
+      final service = HazardService(
+        httpClient: client,
+        authService: _FakeAuthService(signedIn: false),
+      );
+
+      final reports = await service.fetchNearbyHazards(
+        latitude: 19.0330,
+        longitude: 73.0297,
+        radiusMeters: 3000,
+        limit: 25,
+        customBaseUrl: _testBaseUrl,
+      );
+
+      expect(capturedUri.path, '/api/v1/hazards');
+      expect(capturedUri.queryParameters['lat'], '19.033');
+      expect(capturedUri.queryParameters['lon'], '73.0297');
+      expect(capturedUri.queryParameters['radius_m'], '3000.0');
+      expect(capturedUri.queryParameters['limit'], '25');
+      expect(capturedUri.queryParameters['status'], 'active');
+      expect(capturedUri.queryParameters['include_expired'], 'false');
+      expect(reports, hasLength(1));
+      expect(reports.first.id, _testReportId);
+    });
+
+    test('createHazard attaches Bearer header and marks report owned', () async {
+      String? authHeader;
+      final client = MockClient((req) async {
+        authHeader = req.headers['Authorization'];
+        expect(req.method, 'POST');
+        return http.Response(jsonEncode(_sampleReportJson()), 201);
+      });
+      final service = HazardService(
+        httpClient: client,
+        authService: _FakeAuthService(signedIn: true),
+      );
+
+      final created = await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.waterlogging,
+          severity: HazardSeverity.medium,
+          latitude: 19.0771,
+          longitude: 72.9986,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+
+      expect(authHeader, 'Bearer $_testToken');
+      expect(service.isLikelyOwned(created.id), isTrue);
+    });
+
+    test('authenticated methods throw 401 when signed out', () async {
+      final service = HazardService(
+        httpClient: MockClient((_) async => http.Response('', 500)),
+        authService: _FakeAuthService(signedIn: false),
+      );
+
+      await expectLater(
+        service.createHazard(
+          const HazardCreateRequest(
+            hazardType: HazardType.waterlogging,
+            severity: HazardSeverity.low,
+            latitude: 19.0330,
+            longitude: 73.0297,
+          ),
+          customBaseUrl: _testBaseUrl,
+        ),
+        throwsA(isA<HazardApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      await expectLater(
+        service.voteHazard(
+          reportId: _testReportId,
+          vote: HazardVoteType.confirm,
+          customBaseUrl: _testBaseUrl,
+        ),
+        throwsA(isA<HazardApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      await expectLater(
+        service.updateHazardStatus(
+          reportId: _testReportId,
+          status: HazardStatus.resolved,
+          customBaseUrl: _testBaseUrl,
+        ),
+        throwsA(isA<HazardApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+    });
+
+    test('parses backend detail and sanitizes leaked tokens', () async {
+      final client = MockClient((req) async {
+        return http.Response(
+          jsonEncode({'detail': 'Conflict: report is not active.'}),
+          409,
+        );
+      });
+      final service = HazardService(
+        httpClient: client,
+        authService: _FakeAuthService(signedIn: true),
+      );
+      await expectLater(
+        service.voteHazard(
+          reportId: _testReportId,
+          vote: HazardVoteType.clear,
+          customBaseUrl: _testBaseUrl,
+        ),
+        throwsA(
+          isA<HazardApiException>()
+              .having((e) => e.statusCode, 'statusCode', 409)
+              .having((e) => e.message, 'message', 'Conflict: report is not active.'),
+        ),
+      );
+
+      final leakyClient = MockClient(
+        (_) async => http.Response(
+          jsonEncode({'detail': 'bad token $_testToken'}),
+          401,
+        ),
+      );
+      final leakyService = HazardService(
+        httpClient: leakyClient,
+        authService: _FakeAuthService(signedIn: true),
+      );
+      await expectLater(
+        leakyService.voteHazard(
+          reportId: _testReportId,
+          vote: HazardVoteType.confirm,
+          customBaseUrl: _testBaseUrl,
+        ),
+        throwsA(
+          isA<HazardApiException>().having(
+            (e) => e.message,
+            'message',
+            isNot(contains(_testToken)),
+          ),
+        ),
+      );
+    });
+
+    test('fetchHazardHistory handles empty history response', () async {
+      final client = MockClient(
+        (_) async => http.Response(
+          jsonEncode({'report_id': _testReportId, 'total': 0, 'history': []}),
+          200,
+        ),
+      );
+      final service = HazardService(
+        httpClient: client,
+        authService: _FakeAuthService(signedIn: false),
+      );
+      final res = await service.fetchHazardHistory(
+        _testReportId,
+        customBaseUrl: _testBaseUrl,
+      );
+      expect(res.total, 0);
+      expect(res.history, isEmpty);
+    });
+  });
+
+  group('Hazard widgets', () {
+    test('HazardReportSheet validates pilot bounds', () {
+      expect(
+        HazardReportSheet.validateCoordinates(const LatLng(19.0330, 73.0297)),
+        isNull,
+      );
+      expect(
+        HazardReportSheet.validateCoordinates(const LatLng(28.6139, 77.2090)),
+        isNotNull,
+      );
+      expect(
+        HazardReportSheet.validateCoordinates(const LatLng(95.0, 73.0297)),
+        isNotNull,
+      );
+    });
+
+    testWidgets('HazardReportSheet blocks submit outside pilot bounds', (tester) async {
+      final auth = _FakeAuthService(signedIn: true);
+      final service = HazardService(
+        httpClient: MockClient((_) async => http.Response('', 500)),
+        authService: auth,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardReportSheet(
+              hazardService: service,
+              authService: auth,
+              locationService: _FakeLocationService(const LatLng(19.0330, 73.0297)),
+              initialLocation: const LatLng(28.6139, 77.2090),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Submit Hazard Report'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Location must be within the Navi Mumbai pilot area.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('HazardDetailsSheet votes, resolves owned report, and loads history', (tester) async {
+      final auth = _FakeAuthService(signedIn: true);
+      final client = MockClient((req) async {
+        if (req.url.path == '/api/v1/hazards' && req.method == 'POST') {
+          return http.Response(jsonEncode(_sampleReportJson()), 201);
+        }
+        if (req.url.path.endsWith('/vote')) {
+          return http.Response(
+            jsonEncode({
+              'report_id': _testReportId,
+              'current_user_vote': 'confirm',
+              'confirmation_count': 2,
+              'clearing_count': 0,
+              'status': 'active',
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/status')) {
+          return http.Response(
+            jsonEncode({
+              'report_id': _testReportId,
+              'previous_status': 'active',
+              'status': 'resolved',
+              'updated_at': '2026-07-15T10:00:00Z',
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/history')) {
+          return http.Response(
+            jsonEncode({
+              'report_id': _testReportId,
+              'total': 1,
+              'history': [
+                {
+                  'id': 'h1',
+                  'from_status': 'active',
+                  'to_status': 'resolved',
+                  'reason': 'Water receded',
+                  'changed_by': 'u1',
+                  'changed_at': '2026-07-15T10:00:00Z',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('', 404);
+      });
+      final service = HazardService(httpClient: client, authService: auth);
+      // Mark report as owned by creating it in this session.
+      final report = await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.floodedUnderpass,
+          severity: HazardSeverity.high,
+          latitude: 19.0771,
+          longitude: 72.9986,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+
+      var refreshed = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: report,
+              hazardService: service,
+              authService: auth,
+              onReportUpdated: () => refreshed = true,
+            ),
+          ),
+        ),
+      );
+
+      // Vote confirm shows returned counts
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (2)'), findsOneWidget);
+      expect(find.text('Clear (0)'), findsOneWidget);
+
+      // Owner actions visible -> Resolve with confirmation dialog
+      expect(find.text('Resolve'), findsOneWidget);
+      expect(find.text('Dismiss'), findsOneWidget);
+      await tester.tap(find.text('Resolve'));
+      await tester.pumpAndSettle();
+      expect(find.text('Resolve report?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Resolve').last);
+      await tester.pumpAndSettle();
+      expect(refreshed, isTrue);
+      expect(find.text('RESOLVED'), findsOneWidget);
+
+      // View history displays recorded transition
+      await tester.tap(find.text('View Status History'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Active to Resolved'), findsOneWidget);
+      expect(find.text('Water receded'), findsOneWidget);
+    });
+
+    testWidgets('HazardDetailsSheet shows empty history state', (tester) async {
+      final auth = _FakeAuthService(signedIn: false);
+      final service = HazardService(
+        httpClient: MockClient(
+          (_) async => http.Response(
+            jsonEncode({'report_id': _testReportId, 'total': 0, 'history': []}),
+            200,
+          ),
+        ),
+        authService: auth,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: _sampleReport(),
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+
+      // Owner actions hidden for non-owner
+      expect(find.text('Owner Actions'), findsNothing);
+
+      await tester.tap(find.text('View Status History'));
+      await tester.pumpAndSettle();
+      expect(find.text('No status changes recorded yet.'), findsOneWidget);
+    });
+
+    testWidgets('CommunityHazardMarkersLayer renders marker and handles tap', (tester) async {
+      CommunityHazardReport? tapped;
+      final report = _sampleReport();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FlutterMap(
+              options: const MapOptions(
+                initialCenter: LatLng(19.0771, 72.9986),
+                initialZoom: 13,
+              ),
+              children: [
+                CommunityHazardMarkersLayer(
+                  hazards: [report],
+                  onSelectHazard: (r) => tapped = r,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byIcon(Icons.warning_amber_rounded));
+      await tester.pump();
+      expect(tapped?.id, _testReportId);
+    });
+  });
+
+  group('Phase 4.1 regressions', () {
+    test('createHazard does not transfer ownership when user switches while request is in flight', () async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      final responseCompleter = Completer<http.Response>();
+      final service = HazardService(
+        httpClient: MockClient((_) => responseCompleter.future),
+        authService: auth,
+      );
+
+      final createFuture = service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.waterlogging,
+          severity: HazardSeverity.medium,
+          latitude: 19.0330,
+          longitude: 73.0297,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+
+      // User A signs out and User B signs in before POST completes
+      auth.signedIn = false;
+      auth.userId = null;
+      auth.signedIn = true;
+      auth.userId = 'user-b';
+
+      responseCompleter.complete(
+        http.Response(jsonEncode(_sampleReportJson(id: 'report-by-a')), 201),
+      );
+      final created = await createFuture;
+      expect(created.id, 'report-by-a');
+      expect(service.isLikelyOwned('report-by-a'), isFalse);
+
+      // Even if User A signs back in later, stale unowned report is not attributed
+      auth.userId = 'user-a';
+      expect(service.isLikelyOwned('report-by-a'), isFalse);
+    });
+
+    test('ownership tracking resets on sign-out and user switch but survives same-user refresh', () async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      final service = HazardService(
+        httpClient: MockClient(
+          (_) async => http.Response(jsonEncode(_sampleReportJson()), 201),
+        ),
+        authService: auth,
+      );
+
+      final created = await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.waterlogging,
+          severity: HazardSeverity.low,
+          latitude: 19.0330,
+          longitude: 73.0297,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+      expect(service.isLikelyOwned(created.id), isTrue);
+
+      // Same user session refresh keeps ownership
+      auth.signedIn = true;
+      auth.userId = 'user-a';
+      expect(service.isLikelyOwned(created.id), isTrue);
+
+      // User switches to user-b -> ownership cleared
+      auth.userId = 'user-b';
+      expect(service.isLikelyOwned(created.id), isFalse);
+
+      // Switching back to user-a does NOT resurrect stale ownership
+      auth.userId = 'user-a';
+      expect(service.isLikelyOwned(created.id), isFalse);
+
+      // Re-create then sign out -> cleared
+      await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.waterlogging,
+          severity: HazardSeverity.low,
+          latitude: 19.0330,
+          longitude: 73.0297,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+      expect(service.isLikelyOwned(created.id), isTrue);
+      auth.signedIn = false;
+      expect(service.isLikelyOwned(created.id), isFalse);
+    });
+
+    testWidgets('MapScreen auto-loads hazards even when autoFetch is false', (tester) async {
+      int fetchCount = 0;
+      final hazardService = _FakeHazardService(
+        onFetch: (lat, lon) async {
+          fetchCount++;
+          return [_sampleReport()];
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: false),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(fetchCount, 1);
+      expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+    });
+
+    testWidgets('Manual refresh shows error SnackBar when request fails', (tester) async {
+      int calls = 0;
+      final hazardService = _FakeHazardService(
+        onFetch: (lat, lon) async {
+          calls++;
+          if (calls == 1) return const [];
+          throw const HazardApiException('Backend unreachable', 503);
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: false),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('Refresh hazards'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.text('Backend unreachable'), findsOneWidget);
+    });
+
+    testWidgets('Forced refresh during in-flight fetch queues follow-up and renders newer report ID', (tester) async {
+      final firstCompleter = Completer<List<CommunityHazardReport>>();
+      final secondCompleter = Completer<List<CommunityHazardReport>>();
+      int calls = 0;
+
+      final hazardService = _FakeHazardService(
+        onFetch: (lat, lon) {
+          calls++;
+          if (calls == 1) return firstCompleter.future;
+          if (calls == 2) return secondCompleter.future;
+          return Future.value(const []);
+        },
+        onCreate: (req) async => _sampleReport(id: 'new-report-1'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: true),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(calls, 1);
+
+      // Submit a new hazard while the initial fetch is still in flight (queues forced refresh)
+      await tester.tap(find.byTooltip('Report hazard'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Submit Hazard Report'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Complete first (older) fetch — triggers queued second (newer) fetch
+      firstCompleter.complete([_sampleReport(id: 'stale-report')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(calls, 2);
+
+      // Complete second (newer) fetch — must replace stale-report with new-report-1
+      secondCompleter.complete([_sampleReport(id: 'new-report-1')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final layer = tester.widget<CommunityHazardMarkersLayer>(
+        find.byType(CommunityHazardMarkersLayer),
+      );
+      expect(layer.hazards.map((h) => h.id).toList(), ['new-report-1']);
+      expect(layer.hazards.any((h) => h.id == 'stale-report'), isFalse);
+    });
+
+    testWidgets('HazardDetailsSheet sends optional reason and disables voting on 409 conflict', (tester) async {
+      String? capturedReason;
+      int refreshedCount = 0;
+      final auth = _FakeAuthService(signedIn: true);
+      final client = MockClient((req) async {
+        if (req.url.path == '/api/v1/hazards' && req.method == 'POST') {
+          return http.Response(jsonEncode(_sampleReportJson()), 201);
+        }
+        if (req.url.path.endsWith('/vote')) {
+          return http.Response(
+            jsonEncode({'detail': 'Only active hazard reports accept votes.'}),
+            409,
+          );
+        }
+        if (req.url.path.endsWith('/history')) {
+          return http.Response(
+            jsonEncode({
+              'report_id': _testReportId,
+              'total': 1,
+              'history': [
+                {
+                  'id': 'h1',
+                  'from_status': 'active',
+                  'to_status': 'resolved',
+                  'reason': 'Cleared earlier',
+                  'changed_at': '2026-07-15T10:00:00Z',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/status')) {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          capturedReason = body['reason'] as String?;
+          return http.Response(
+            jsonEncode({
+              'report_id': _testReportId,
+              'previous_status': 'active',
+              'status': 'resolved',
+              'updated_at': '2026-07-15T10:00:00Z',
+            }),
+            200,
+          );
+        }
+        return http.Response('', 404);
+      });
+      final service = HazardService(httpClient: client, authService: auth);
+      final report = await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.floodedUnderpass,
+          severity: HazardSeverity.high,
+          latitude: 19.0771,
+          longitude: 72.9986,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+
+      // Part 1: 409 vote conflict disables voting and updates status badge from history
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: report,
+              hazardService: service,
+              authService: auth,
+              onReportUpdated: () => refreshedCount++,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(refreshedCount, 1);
+      expect(find.text('Only active hazard reports accept votes.'), findsOneWidget);
+      expect(find.text('RESOLVED'), findsOneWidget);
+      final confirmBtn = tester.widget<OutlinedButton>(
+        find.widgetWithText(OutlinedButton, 'Confirm'),
+      );
+      expect(confirmBtn.onPressed, isNull);
+
+      // Part 2: fresh sheet sends optional reason on Resolve
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('fresh-sheet'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+              onReportUpdated: () => refreshedCount++,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Resolve'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Cleared by NMC crew');
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Resolve').last);
+      await tester.pumpAndSettle();
+      expect(capturedReason, 'Cleared by NMC crew');
+      expect(refreshedCount, 2);
+    });
+
+    testWidgets('HazardReportSheet preserves draft values when Pick on Map pressed', (tester) async {
+      HazardReportDraft? capturedDraft;
+      final auth = _FakeAuthService(signedIn: true);
+      final service = HazardService(
+        httpClient: MockClient((_) async => http.Response('', 500)),
+        authService: auth,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () {
+                  HazardReportSheet.show(
+                    context,
+                    hazardService: service,
+                    authService: auth,
+                    locationService: _FakeLocationService(
+                      const LatLng(19.0330, 73.0297),
+                    ),
+                    initialLocation: const LatLng(19.0330, 73.0297),
+                    onPickOnMap: (draft) => capturedDraft = draft,
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('High'));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), 'Waist-deep water');
+      await tester.tap(find.text('Pick on Map'));
+      await tester.pumpAndSettle();
+
+      expect(capturedDraft?.severity, HazardSeverity.high);
+      expect(capturedDraft?.description, 'Waist-deep water');
+    });
+
+    testWidgets('Route picking exits hazard picking mode', (tester) async {
+      final hazardService = _FakeHazardService(onFetch: (_, _) async => const []);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: true),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Enter hazard pick mode
+      await tester.tap(find.byTooltip('Report hazard'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pick on Map'));
+      await tester.pumpAndSettle();
+      expect(find.text('Tap map to choose hazard location'), findsOneWidget);
+
+      // Start route search -> pick on map for destination
+      await tester.tap(find.text('Where to?'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Pick on Map'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Tap map to choose hazard location'), findsNothing);
+      expect(find.textContaining('Tap map to set'), findsOneWidget);
+    });
+
+    testWidgets('Backend environment switch clears old hazards, uses new URL, and ignores stale in-flight response', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      AppConfig.resetInitializationForTesting();
+      await AppConfig.initialize();
+      await AppConfig.setLocalApiBaseUrl('https://local.example.test');
+      await AppConfig.setHostedApiBaseUrl('https://hosted.example.test');
+      await AppConfig.setBackendEnvironment(BackendEnvironment.local);
+
+      final capturedBaseUrls = <String>[];
+      final oldRefreshCompleter = Completer<List<CommunityHazardReport>>();
+      final newEnvCompleter = Completer<List<CommunityHazardReport>>();
+      int calls = 0;
+
+      final hazardService = _FakeHazardService(
+        onFetch: (lat, lon) {
+          capturedBaseUrls.add(AppConfig.apiBaseUrl);
+          calls++;
+          if (calls == 1) {
+            return Future.value([_sampleReport(id: 'local-report')]);
+          }
+          if (calls == 2) {
+            return oldRefreshCompleter.future;
+          }
+          return newEnvCompleter.future;
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: false),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(calls, 1);
+      expect(capturedBaseUrls.first, 'https://local.example.test');
+      expect(
+        tester
+            .widget<CommunityHazardMarkersLayer>(
+              find.byType(CommunityHazardMarkersLayer),
+            )
+            .hazards
+            .map((h) => h.id)
+            .toList(),
+        ['local-report'],
+      );
+
+      // Start a refresh against the old backend that remains in flight
+      await tester.tap(find.byTooltip('Refresh hazards'));
+      await tester.pump();
+      expect(calls, 2);
+
+      // Switch to Hosted backend while old refresh is still in flight
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('env_option_hosted')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Old marker cleared immediately before new backend finishes
+      expect(find.byType(CommunityHazardMarkersLayer), findsNothing);
+      expect(calls, 3);
+      expect(capturedBaseUrls.last, 'https://hosted.example.test');
+
+      // New backend completes with hosted-report
+      newEnvCompleter.complete([
+        _sampleReport(id: 'hosted-report', severity: HazardSeverity.low),
+      ]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Old in-flight request completes AFTER new backend — must be ignored
+      oldRefreshCompleter.complete([_sampleReport(id: 'stale-local-report')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final layer = tester.widget<CommunityHazardMarkersLayer>(
+        find.byType(CommunityHazardMarkersLayer),
+      );
+      expect(layer.hazards.map((h) => h.id).toList(), ['hosted-report']);
+      expect(layer.hazards.any((h) => h.id == 'stale-local-report'), isFalse);
+      expect(layer.hazards.any((h) => h.id == 'local-report'), isFalse);
+    });
+
+    testWidgets('Map movement triggers debounced hazard refresh after 500 ms', (tester) async {
+      int calls = 0;
+      final hazardService = _FakeHazardService(
+        onFetch: (lat, lon) async {
+          calls++;
+          return const [];
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MapScreen(
+            autoFetch: false,
+            hazardService: hazardService,
+            authService: _FakeAuthService(signedIn: false),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(calls, 1);
+
+      // Pan the map far enough (>1.5 km) to trigger debounced refresh
+      await tester.drag(find.byType(FlutterMap), const Offset(-250, -250));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(calls, 1); // still debouncing
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(calls, 2);
+    });
+  });
+}

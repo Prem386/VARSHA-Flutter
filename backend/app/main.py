@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.api.routes import health, alerts, rainfall, places, auth
+from app.api.routes import health, alerts, rainfall, places, auth, hazards
 from app.services.weather.redis_client import weather_redis_client
 from app.services.weather.scheduler import weather_scheduler
 from app.db.client import db_client
@@ -57,7 +57,7 @@ if settings.CORS_ORIGINS:
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=False,  # ponytail: no session cookies or auth credentials in Phase 5.2
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -67,3 +67,4 @@ app.include_router(alerts.router, prefix=settings.API_V1_STR)
 app.include_router(rainfall.router, prefix=settings.API_V1_STR)
 app.include_router(places.router, prefix=settings.API_V1_STR)
 app.include_router(auth.router, prefix=settings.API_V1_STR)
+app.include_router(hazards.router, prefix=settings.API_V1_STR)

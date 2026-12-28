@@ -6,6 +6,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/pilot_constants.dart';
+import '../../core/errors/app_exceptions.dart';
 import '../../models/alert.dart';
 import '../../models/hazard.dart';
 import '../../models/risk_assessment.dart';
@@ -13,15 +14,20 @@ import '../../models/route.dart';
 import '../../models/scenario.dart';
 import '../../models/weather.dart';
 import '../../services/auth/auth_service.dart';
+import '../../services/hazards/hazard_service.dart';
+import '../../services/location/location_service.dart';
 import '../../services/routing/osrm_service.dart';
 import '../../services/routing/route_risk_scoring.dart';
 import '../../services/weather/weather_service.dart';
+import '../hazards/hazard_details_sheet.dart';
+import '../hazards/hazard_report_sheet.dart';
 import '../routing/polyline_hit_tester.dart';
 import '../routing/route_planner_sheet.dart';
 import '../settings/settings_sheet.dart';
 import '../shell/about_sheet.dart';
 import '../shell/persistent_disclaimer.dart';
 import '../weather/weather_alerts_sheet.dart';
+import 'community_hazard_markers_layer.dart';
 import 'endpoint_markers_layer.dart';
 import 'floating_search_panel.dart';
 import 'hazard_context_card.dart';
@@ -36,8 +42,11 @@ class MapScreen extends StatefulWidget {
   final WeatherService? weatherService;
   final OsrmService? osrmService;
   final AuthService? authService;
+  final HazardService? hazardService;
+  final LocationService? locationService;
   final bool showBottomDisclaimer;
   final bool autoFetch;
+  final bool autoFetchHazards;
   final void Function(int initialTab)? onNavigateToWeather;
   final RainfallResponse? initialRainfall;
   final AlertListResponse? initialAlerts;
@@ -49,8 +58,11 @@ class MapScreen extends StatefulWidget {
     this.weatherService,
     this.osrmService,
     this.authService,
+    this.hazardService,
+    this.locationService,
     this.showBottomDisclaimer = true,
     this.autoFetch = true,
+    this.autoFetchHazards = true,
     this.onNavigateToWeather,
     this.initialRainfall,
     this.initialAlerts,
@@ -68,6 +80,20 @@ class _MapScreenState extends State<MapScreen> {
 
   late final OsrmService _osrmService;
   late final WeatherService _weatherService;
+  late final AuthService _authService;
+  late final HazardService _hazardService;
+  late final LocationService _locationService;
+
+  // Community Hazards State
+  List<CommunityHazardReport> _communityHazards = [];
+  bool _isLoadingHazards = false;
+  bool _isPickingHazardLocation = false;
+  HazardReportDraft? _hazardReportDraft;
+  LatLng? _lastHazardFetchCenter;
+  Timer? _hazardFetchDebounce;
+  int _hazardFetchGeneration = 0;
+  LatLng? _pendingHazardCenter;
+  bool _pendingHazardUserInitiated = false;
 
   // Endpoint & Selection State
   SelectedLocation? _origin;
@@ -133,6 +159,9 @@ class _MapScreenState extends State<MapScreen> {
     super.initState();
     _osrmService = widget.osrmService ?? OsrmService();
     _weatherService = widget.weatherService ?? WeatherService();
+    _authService = widget.authService ?? AuthService.shared;
+    _hazardService = widget.hazardService ?? HazardService.shared;
+    _locationService = widget.locationService ?? LocationService();
     _sheetController.addListener(_onSheetSizeChanged);
 
     if (widget.initialRainfall != null || widget.initialAlerts != null) {
@@ -146,6 +175,9 @@ class _MapScreenState extends State<MapScreen> {
       }
     } else if (widget.autoFetch) {
       _loadStatusData();
+    }
+    if (widget.autoFetchHazards) {
+      _loadNearbyHazards(PilotConstants.naviMumbaiCenter, force: true);
     }
   }
 
@@ -178,10 +210,150 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   void dispose() {
+    _hazardFetchDebounce?.cancel();
     _sheetController.removeListener(_onSheetSizeChanged);
     _mapController.dispose();
     _sheetController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadNearbyHazards(
+    LatLng center, {
+    bool force = false,
+    bool userInitiated = false,
+  }) async {
+    if (!force && !userInitiated && _lastHazardFetchCenter != null) {
+      final movedMeters = const Distance().as(
+        LengthUnit.Meter,
+        _lastHazardFetchCenter!,
+        center,
+      );
+      if (movedMeters < 1500) return;
+    }
+
+    if (_isLoadingHazards) {
+      if (force || userInitiated) {
+        _pendingHazardCenter = center;
+        _pendingHazardUserInitiated =
+            _pendingHazardUserInitiated || userInitiated;
+      }
+      return;
+    }
+
+    final generation = ++_hazardFetchGeneration;
+    setState(() => _isLoadingHazards = true);
+    try {
+      final reports = await _hazardService.fetchNearbyHazards(
+        latitude: center.latitude,
+        longitude: center.longitude,
+      );
+      if (!mounted || generation != _hazardFetchGeneration) return;
+      setState(() {
+        _communityHazards = reports;
+        _lastHazardFetchCenter = center;
+      });
+    } catch (err) {
+      if (!mounted || generation != _hazardFetchGeneration) return;
+      if (userInitiated) {
+        final message = err is HazardApiException
+            ? err.message
+            : 'Unable to refresh hazard reports.';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted && generation == _hazardFetchGeneration) {
+        final nextCenter = _pendingHazardCenter;
+        final nextUserInitiated = _pendingHazardUserInitiated;
+        _pendingHazardCenter = null;
+        _pendingHazardUserInitiated = false;
+        setState(() => _isLoadingHazards = false);
+        if (nextCenter != null) {
+          unawaited(
+            _loadNearbyHazards(
+              nextCenter,
+              force: true,
+              userInitiated: nextUserInitiated,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  void _refreshHazardsAfterConfigChange() {
+    _hazardFetchDebounce?.cancel();
+    _hazardFetchGeneration++;
+    _pendingHazardCenter = null;
+    _pendingHazardUserInitiated = false;
+    setState(() {
+      _communityHazards = [];
+      _lastHazardFetchCenter = null;
+      _isLoadingHazards = false;
+    });
+    _loadNearbyHazards(_currentMapCenter(), force: true);
+  }
+
+  void _onMapPositionChanged(MapCamera camera, bool hasGesture) {
+    if (!widget.autoFetchHazards || !hasGesture) return;
+    _hazardFetchDebounce?.cancel();
+    _hazardFetchDebounce = Timer(const Duration(milliseconds: 500), () {
+      if (mounted) {
+        _loadNearbyHazards(camera.center);
+      }
+    });
+  }
+
+  LatLng _currentMapCenter() {
+    try {
+      return _mapController.camera.center;
+    } catch (_) {
+      return PilotConstants.naviMumbaiCenter;
+    }
+  }
+
+  Future<void> _openReportHazardSheet({LatLng? initialLocation}) async {
+    final created = await HazardReportSheet.show(
+      context,
+      hazardService: _hazardService,
+      authService: _authService,
+      locationService: _locationService,
+      initialLocation: initialLocation ?? _currentMapCenter(),
+      initialDraft: _hazardReportDraft,
+      onPickOnMap: (draft) {
+        if (mounted) {
+          setState(() {
+            _hazardReportDraft = draft;
+            _isPickOnMapActive = false;
+            _isPickingHazardLocation = true;
+          });
+        }
+      },
+    );
+    if (created != null && mounted) {
+      _hazardReportDraft = null;
+      await _loadNearbyHazards(created.coordinates, force: true);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Hazard report submitted.')),
+      );
+    } else if (!_isPickingHazardLocation) {
+      _hazardReportDraft = null;
+    }
+  }
+
+  void _openCommunityHazardDetails(CommunityHazardReport report) {
+    HazardDetailsSheet.show(
+      context,
+      report: report,
+      hazardService: _hazardService,
+      authService: _authService,
+      onReportUpdated: () => _loadNearbyHazards(
+        _lastHazardFetchCenter ?? _currentMapCenter(),
+        force: true,
+      ),
+    );
   }
 
   bool _isAnimatingSheet = false;
@@ -301,6 +473,12 @@ class _MapScreenState extends State<MapScreen> {
   void _handleMapTap(TapPosition tapPosition, LatLng latLng) {
     FocusManager.instance.primaryFocus?.unfocus();
 
+    if (_isPickingHazardLocation) {
+      setState(() => _isPickingHazardLocation = false);
+      _openReportHazardSheet(initialLocation: latLng);
+      return;
+    }
+
     // 1. If hazard context card is displayed, tapping map dismisses it
     if (_inspectedHazard != null) {
       setState(() => _inspectedHazard = null);
@@ -366,6 +544,7 @@ class _MapScreenState extends State<MapScreen> {
     setState(() {
       _activeTarget = target;
       _isPickOnMapActive = true;
+      _isPickingHazardLocation = false;
       _isSearchingDestination = false;
     });
     _collapsePlanner();
@@ -542,6 +721,7 @@ class _MapScreenState extends State<MapScreen> {
               minZoom: 9.0,
               maxZoom: 18.0,
               onTap: _handleMapTap,
+              onPositionChanged: _onMapPositionChanged,
             ),
             children: [
               TileLayer(
@@ -569,6 +749,13 @@ class _MapScreenState extends State<MapScreen> {
                 hazards: currentHazards,
                 onSelectHazard: (h) => setState(() => _inspectedHazard = h),
               ),
+
+              // Live Community Hazards
+              if (_communityHazards.isNotEmpty)
+                CommunityHazardMarkersLayer(
+                  hazards: _communityHazards,
+                  onSelectHazard: _openCommunityHazardDetails,
+                ),
 
               // Origin & Destination Pins
               EndpointMarkersLayer(origin: _origin, destination: _destination),
@@ -616,11 +803,13 @@ class _MapScreenState extends State<MapScreen> {
                         SettingsSheet.show(
                           context,
                           authService: widget.authService,
+                          weatherService: _weatherService,
                           onConfigChanged: () {
                             _loadStatusData();
                             if (_origin != null && _destination != null) {
                               _handlePlanRoute();
                             }
+                            _refreshHazardsAfterConfigChange();
                           },
                         );
                       },
@@ -675,6 +864,41 @@ class _MapScreenState extends State<MapScreen> {
                       const SizedBox(height: 6),
                       _buildPickOnMapBanner(),
                     ],
+
+                    if (_isPickingHazardLocation) ...[
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.surface,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppColors.amber),
+                        ),
+                        child: Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Tap map to choose hazard location',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => setState(
+                                () => _isPickingHazardLocation = false,
+                              ),
+                              child: const Text('Cancel'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -687,6 +911,49 @@ class _MapScreenState extends State<MapScreen> {
             bottom: _routes.isNotEmpty ? 100 : 16,
             child: MapLegend(hasAlternativeRoutes: _routes.length > 1),
           ),
+
+          // 3b. Community Hazard Actions (Bottom-Left)
+          if (_routes.isEmpty &&
+              !_isPickOnMapActive &&
+              !_isPickingHazardLocation &&
+              _inspectedHazard == null)
+            Positioned(
+              left: 12,
+              bottom: 16,
+              child: Row(
+                children: [
+                  FloatingActionButton.small(
+                    heroTag: 'report_hazard_fab',
+                    tooltip: 'Report hazard',
+                    backgroundColor: AppColors.amber,
+                    foregroundColor: AppColors.textPrimary,
+                    onPressed: _openReportHazardSheet,
+                    child: const Icon(Icons.add_alert_outlined),
+                  ),
+                  const SizedBox(width: 8),
+                  FloatingActionButton.small(
+                    heroTag: 'refresh_hazards_fab',
+                    tooltip: 'Refresh hazards',
+                    backgroundColor: AppColors.surface,
+                    foregroundColor: AppColors.textPrimary,
+                    onPressed: _isLoadingHazards
+                        ? null
+                        : () => _loadNearbyHazards(
+                              _currentMapCenter(),
+                              force: true,
+                              userInitiated: true,
+                            ),
+                    child: _isLoadingHazards
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+            ),
 
           // 4. Contextual Hazard Details Card (Non-destructive overlay)
           if (_inspectedHazard != null)
