@@ -1,10 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show SocketException;
 import 'package:http/http.dart' as http;
 import '../../core/config/app_config.dart';
 import '../../core/errors/app_exceptions.dart';
 import '../../models/alert.dart';
 import '../../models/weather.dart';
+
+/// Result of a backend `/api/v1/health` check with user-facing message.
+class BackendHealthResult {
+  final bool isOk;
+  final String message;
+
+  const BackendHealthResult({
+    required this.isOk,
+    required this.message,
+  });
+}
 
 class _RainfallCacheEntry {
   final RainfallResponse data;
@@ -187,16 +199,72 @@ class WeatherService {
     return alerts;
   }
 
+  /// Detailed health check returning actionable status message for Settings UI.
+  Future<BackendHealthResult> checkBackendHealthDetailed({
+    String? customBaseUrl,
+    bool isHosted = false,
+  }) async {
+    final baseUrl = (customBaseUrl ?? AppConfig.apiBaseUrl)
+        .trim()
+        .replaceAll(RegExp(r'/+$'), '');
+    if (baseUrl.isEmpty) {
+      return BackendHealthResult(
+        isOk: false,
+        message: isHosted
+            ? 'Hosted backend URL is not configured. Enter your Render URL below.'
+            : 'Backend URL is empty. Enter a valid FastAPI URL below.',
+      );
+    }
+
+    final uri = Uri.tryParse('$baseUrl/api/v1/health');
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return BackendHealthResult(
+        isOk: false,
+        message: 'Invalid backend URL: $baseUrl',
+      );
+    }
+
+    try {
+      final res = await _client.get(uri).timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        return const BackendHealthResult(
+          isOk: true,
+          message: 'Backend connected (/api/v1/health OK)',
+        );
+      }
+      return BackendHealthResult(
+        isOk: false,
+        message: isHosted
+            ? 'Hosted backend returned HTTP ${res.statusCode}. It may be waking up or unavailable.'
+            : 'Local backend returned HTTP ${res.statusCode}. Verify FastAPI server status.',
+      );
+    } on TimeoutException {
+      return BackendHealthResult(
+        isOk: false,
+        message: isHosted
+            ? 'Hosted backend health check timed out ($baseUrl). Render service may be starting or unavailable.'
+            : 'Connection timed out ($baseUrl). Verify laptop IPv4, Wi-Fi, and that FastAPI is running.',
+      );
+    } on SocketException {
+      return BackendHealthResult(
+        isOk: false,
+        message: isHosted
+            ? 'Unable to reach hosted backend ($baseUrl). Check internet connection or Render URL.'
+            : 'Local backend unreachable ($baseUrl). Check FastAPI is running and laptop IPv4 is correct.',
+      );
+    } catch (_) {
+      return BackendHealthResult(
+        isOk: false,
+        message: isHosted
+            ? 'Network failure connecting to hosted backend ($baseUrl).'
+            : 'Network failure connecting to local backend ($baseUrl).',
+      );
+    }
+  }
+
   /// Convenience health check method.
   Future<bool> checkBackendHealth({String? customBaseUrl}) async {
-    final baseUrl = (customBaseUrl ?? AppConfig.apiBaseUrl).replaceAll(RegExp(r'/+$'), '');
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/v1/health'))
-          .timeout(const Duration(seconds: 5));
-      return res.statusCode == 200;
-    } catch (_) {
-      return false;
-    }
+    final result = await checkBackendHealthDetailed(customBaseUrl: customBaseUrl);
+    return result.isOk;
   }
 }

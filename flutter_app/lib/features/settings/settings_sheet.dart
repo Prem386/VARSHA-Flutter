@@ -11,17 +11,20 @@ import '../auth/auth_screen.dart';
 class SettingsSheet extends StatefulWidget {
   final VoidCallback onConfigChanged;
   final AuthService? authService;
+  final WeatherService? weatherService;
 
   const SettingsSheet({
     super.key,
     required this.onConfigChanged,
     this.authService,
+    this.weatherService,
   });
 
   static void show(
     BuildContext context, {
     required VoidCallback onConfigChanged,
     AuthService? authService,
+    WeatherService? weatherService,
   }) {
     showModalBottomSheet(
       context: context,
@@ -30,6 +33,7 @@ class SettingsSheet extends StatefulWidget {
       builder: (context) => SettingsSheet(
         onConfigChanged: onConfigChanged,
         authService: authService,
+        weatherService: weatherService,
       ),
     );
   }
@@ -42,8 +46,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
   late final TextEditingController _apiController;
   late final TextEditingController _osrmController;
   late final AuthService _authService;
+  late final WeatherService _weatherService;
   StreamSubscription<AuthState>? _authSubscription;
 
+  late BackendEnvironment _selectedEnvironment;
   bool _isCheckingHealth = false;
   String? _healthStatus;
   bool _isHealthOk = false;
@@ -56,9 +62,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
   @override
   void initState() {
     super.initState();
+    _selectedEnvironment = AppConfig.backendEnvironment;
     _apiController = TextEditingController(text: AppConfig.apiBaseUrl);
     _osrmController = TextEditingController(text: AppConfig.osrmRouterUrl);
     _authService = widget.authService ?? AuthService.shared;
+    _weatherService = widget.weatherService ?? WeatherService.shared;
     _authSubscription = _authService.authStateChanges.listen((_) {
       if (!mounted) return;
       setState(() {
@@ -265,22 +273,34 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
+  Future<void> _selectEnvironment(BackendEnvironment env) async {
+    await AppConfig.setBackendEnvironment(env);
+    final updatedUrl = AppConfig.apiBaseUrl;
+    if (!mounted) return;
+    setState(() {
+      _selectedEnvironment = env;
+      _apiController.text = updatedUrl;
+    });
+    widget.onConfigChanged();
+    await _checkHealth();
+  }
+
   Future<void> _checkHealth() async {
     setState(() {
       _isCheckingHealth = true;
       _healthStatus = null;
     });
 
-    final weatherService = WeatherService();
-    final ok = await weatherService.checkBackendHealth(customBaseUrl: _apiController.text);
+    final result = await _weatherService.checkBackendHealthDetailed(
+      customBaseUrl: _apiController.text,
+      isHosted: _selectedEnvironment == BackendEnvironment.hosted,
+    );
 
     if (mounted) {
       setState(() {
         _isCheckingHealth = false;
-        _isHealthOk = ok;
-        _healthStatus = ok
-            ? 'Backend connected (/api/v1/health OK)'
-            : 'Backend unreachable. Verify server is running on ${_apiController.text}';
+        _isHealthOk = result.isOk;
+        _healthStatus = result.message;
       });
     }
   }
@@ -300,11 +320,148 @@ class _SettingsSheetState extends State<SettingsSheet> {
   Future<void> _reset() async {
     await AppConfig.resetToDefaults();
     setState(() {
+      _selectedEnvironment = AppConfig.backendEnvironment;
       _apiController.text = AppConfig.apiBaseUrl;
       _osrmController.text = AppConfig.osrmRouterUrl;
     });
     _checkHealth();
     widget.onConfigChanged();
+  }
+
+  Widget _buildEnvironmentOption({
+    required Key key,
+    required BackendEnvironment environment,
+    required String title,
+    required String subtitle,
+    required IconData icon,
+  }) {
+    final isSelected = _selectedEnvironment == environment;
+    return Expanded(
+      child: InkWell(
+        key: key,
+        onTap: () => _selectEnvironment(environment),
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          decoration: BoxDecoration(
+            color: isSelected
+                ? AppColors.amberLight.withAlpha(64)
+                : AppColors.background,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: isSelected ? AppColors.amber : AppColors.borderSubtle,
+              width: isSelected ? 1.5 : 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: 18,
+                color: isSelected ? AppColors.amberText : AppColors.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: isSelected
+                            ? AppColors.textPrimary
+                            : AppColors.textSecondary,
+                      ),
+                    ),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: isSelected
+                            ? AppColors.amberText
+                            : AppColors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (isSelected)
+                const Icon(
+                  Icons.check_circle,
+                  size: 16,
+                  color: AppColors.amber,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBackendEnvironmentSection() {
+    final activeUrl = _apiController.text.trim();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Backend Environment',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+            color: AppColors.textPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _buildEnvironmentOption(
+              key: const Key('env_option_hosted'),
+              environment: BackendEnvironment.hosted,
+              title: 'Hosted Backend',
+              subtitle: AppConfig.isHostedConfigured ? 'Render' : 'URL required',
+              icon: Icons.cloud_outlined,
+            ),
+            const SizedBox(width: 8),
+            _buildEnvironmentOption(
+              key: const Key('env_option_local'),
+              environment: BackendEnvironment.local,
+              title: 'Local/System Backend',
+              subtitle: 'Local Wi-Fi',
+              icon: Icons.lan_outlined,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: AppColors.background,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: AppColors.borderSubtle),
+          ),
+          child: Text(
+            activeUrl.isNotEmpty
+                ? 'Active URL: $activeUrl'
+                : 'Active URL: Not configured (enter Render URL below)',
+            key: const Key('active_backend_url_text'),
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: activeUrl.isNotEmpty
+                  ? AppColors.textSecondary
+                  : AppColors.riskHigh,
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   @override
@@ -374,6 +531,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
             const SizedBox(height: 16),
 
+            _buildBackendEnvironmentSection(),
+
+            const SizedBox(height: 12),
+
             // Health Status Banner
             Container(
               padding: const EdgeInsets.all(12),
@@ -430,10 +591,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
             TextField(
               controller: _apiController,
               decoration: const InputDecoration(
-                hintText: 'e.g. http://10.0.2.2:8000 or http://127.0.0.1:8000',
+                hintText: 'e.g. http://192.168.31.31:8000 or https://your-service.onrender.com',
               ),
               style: const TextStyle(fontSize: 13),
-              onChanged: (_) => _checkHealth(),
+              onChanged: (_) {
+                setState(() {});
+                _checkHealth();
+              },
             ),
 
             const SizedBox(height: 8),
@@ -446,14 +610,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ActionChip(
                   label: const Text('Android Emulator (10.0.2.2:8000)', style: TextStyle(fontSize: 11)),
                   onPressed: () {
-                    _apiController.text = 'http://10.0.2.2:8000';
+                    setState(() => _apiController.text = 'http://10.0.2.2:8000');
                     _checkHealth();
                   },
                 ),
                 ActionChip(
                   label: const Text('Localhost (127.0.0.1:8000)', style: TextStyle(fontSize: 11)),
                   onPressed: () {
-                    _apiController.text = 'http://127.0.0.1:8000';
+                    setState(() => _apiController.text = 'http://127.0.0.1:8000');
                     _checkHealth();
                   },
                 ),
