@@ -13,15 +13,18 @@ ARCHITECTURE & CONCURRENCY:
 - Respects Open-Meteo rate limits and daily quota cooldowns (HTTP 429).
 """
 import asyncio
+import json
 import logging
+import math
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
+import asyncpg
 import httpx
 
 from app.core.config import settings
-from app.schemas.common import Coordinate
+from app.db.client import db_client
 from app.schemas.rainfall import RainfallResponse
 from app.services.weather.grid import PilotCell, get_all_cells
 from app.services.weather.open_meteo import (
@@ -35,6 +38,199 @@ logger = logging.getLogger(__name__)
 
 SCHEDULER_LOCK_KEY = "weather:lock:scheduler"
 SCHEDULER_LOCK_TTL_MS = 120_000  # 2 minutes lock lease
+WEATHER_FORECAST_SOURCE = "open_meteo_forecast"
+
+_INSERT_WEATHER_OBSERVATION_SQL = """
+INSERT INTO weather_observations (
+    cell_id,
+    observed_at,
+    precipitation_mm,
+    rain_mm,
+    precipitation_probability,
+    source,
+    payload
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+ON CONFLICT (cell_id, observed_at, source) DO NOTHING
+"""
+
+_GET_LATEST_OBSERVATIONS_SQL = """
+SELECT cell_id, MAX(observed_at) AS last_observed_at
+FROM weather_observations
+WHERE source = $1
+GROUP BY cell_id
+"""
+
+
+def _finite_non_negative(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def _finite_probability(value: Optional[float]) -> Optional[float]:
+    f = _finite_non_negative(value)
+    if f is None or f > 100.0:
+        return None
+    return f
+
+
+def extract_weather_observation(
+    cell_id: str,
+    snapshot: RainfallResponse,
+) -> Optional[Dict[str, Any]]:
+    """Extract a single normalized row for weather_observations from a valid fresh forecast.
+
+    Returns None for invalid, cached, stale, non-model, or timestamp-missing snapshots
+    so misleading records are never written. Missing numeric values remain None (SQL NULL).
+    """
+    if not cell_id or not cell_id.strip():
+        return None
+    if snapshot.provider.status != "ok":
+        return None
+    if snapshot.provider.is_cached or snapshot.provider.is_stale:
+        return None
+    if not snapshot.is_model_derived or snapshot.is_physical_observation:
+        return None
+
+    observed_at: Optional[datetime] = None
+    precipitation_mm: Optional[float] = None
+    # Open-Meteo request fetches precipitation + precipitation_probability only; keep rain_mm NULL.
+    rain_mm: Optional[float] = None
+    precipitation_probability: Optional[float] = None
+    window: str
+    interval_seconds: int
+
+    if snapshot.current is not None:
+        ts = snapshot.current.timestamp
+        if not isinstance(ts, datetime) or ts.tzinfo is None:
+            return None
+        observed_at = ts.astimezone(timezone.utc)
+        precipitation_mm = _finite_non_negative(snapshot.current.precipitation_mm)
+        # Do not copy hourly probability onto a 15-minute current-window accumulation row.
+        precipitation_probability = None
+        window = "current"
+        interval_seconds = int(snapshot.current.interval_seconds)
+    elif snapshot.hourly:
+        step = snapshot.hourly[0]
+        ts = step.timestamp
+        if not isinstance(ts, datetime) or ts.tzinfo is None:
+            return None
+        observed_at = ts.astimezone(timezone.utc)
+        precipitation_mm = _finite_non_negative(step.precipitation_mm)
+        precipitation_probability = _finite_probability(step.precipitation_probability_pct)
+        window = "hourly"
+        interval_seconds = int(step.interval_minutes) * 60
+    else:
+        return None
+
+    retrieved_at = snapshot.provider.retrieved_at
+    retrieved_at_iso = (
+        retrieved_at.astimezone(timezone.utc).isoformat()
+        if isinstance(retrieved_at, datetime) and retrieved_at.tzinfo is not None
+        else None
+    )
+
+    payload: Dict[str, Any] = {
+        "data_type": snapshot.data_type,
+        "is_model_derived": True,
+        "is_physical_observation": False,
+        "window": window,
+        "interval_seconds": interval_seconds,
+        "provider": snapshot.provider.provider,
+        "retrieved_at": retrieved_at_iso,
+        "hourly_steps_count": len(snapshot.hourly),
+    }
+    if snapshot.model_metadata is not None:
+        payload["model_metadata"] = {
+            "source": snapshot.model_metadata.source,
+            "grid_latitude": snapshot.model_metadata.grid_latitude,
+            "grid_longitude": snapshot.model_metadata.grid_longitude,
+            "elevation_m": snapshot.model_metadata.elevation_m,
+            "timezone": snapshot.model_metadata.timezone,
+            "cell_id": snapshot.model_metadata.cell_id,
+        }
+    if snapshot.summary is not None:
+        payload["summary"] = {
+            "forecast_hours": snapshot.summary.forecast_hours,
+            "total_precipitation_mm": snapshot.summary.total_precipitation_mm,
+            "max_hourly_precipitation_mm": snapshot.summary.max_hourly_precipitation_mm,
+            "max_probability_pct": snapshot.summary.max_probability_pct,
+            "valid_hours": snapshot.summary.valid_hours,
+            "is_complete": snapshot.summary.is_complete,
+        }
+
+    return {
+        "cell_id": cell_id.strip(),
+        "observed_at": observed_at,
+        "precipitation_mm": precipitation_mm,
+        "rain_mm": rain_mm,
+        "precipitation_probability": precipitation_probability,
+        "source": WEATHER_FORECAST_SOURCE,
+        "payload": payload,
+    }
+
+
+async def persist_weather_snapshot(
+    cell_id: str,
+    snapshot: RainfallResponse,
+) -> bool:
+    """Persist a validated forecast snapshot into PostgreSQL weather_observations idempotently.
+
+    Returns True if a new row was inserted, False if skipped (invalid, duplicate, or DB error).
+    Never raises database errors to callers and never logs connection details.
+    """
+    if not db_client.is_available:
+        return False
+
+    record = extract_weather_observation(cell_id, snapshot)
+    if record is None:
+        logger.debug(
+            "Skipped persisting weather snapshot for cell '%s': invalid or incomplete forecast payload.",
+            cell_id,
+        )
+        return False
+
+    try:
+        async with db_client.acquire() as conn:
+            status_tag = await conn.execute(
+                _INSERT_WEATHER_OBSERVATION_SQL,
+                record["cell_id"],
+                record["observed_at"],
+                record["precipitation_mm"],
+                record["rain_mm"],
+                record["precipitation_probability"],
+                record["source"],
+                json.dumps(record["payload"]),
+            )
+        inserted = isinstance(status_tag, str) and status_tag.endswith(" 1")
+        if inserted:
+            logger.info(
+                "Persisted forecast snapshot to weather_observations: cell=%s observed_at=%s source=%s",
+                record["cell_id"],
+                record["observed_at"].isoformat(),
+                record["source"],
+            )
+        else:
+            logger.debug(
+                "Duplicate forecast snapshot ignored: cell=%s observed_at=%s source=%s",
+                record["cell_id"],
+                record["observed_at"].isoformat(),
+                record["source"],
+            )
+        return inserted
+    except (asyncpg.PostgresError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        logger.warning(
+            "Failed to persist weather snapshot for cell '%s': %s",
+            record["cell_id"],
+            type(exc).__name__,
+        )
+        return False
 
 
 class WeatherScheduler:
@@ -45,6 +241,18 @@ class WeatherScheduler:
         self._running: bool = False
         self._worker_id: str = str(uuid.uuid4())
         self._last_refresh_time: Optional[datetime] = None
+        # Single-process guard used only when REDIS_URL is unconfigured and DB is available.
+        self._local_lock = asyncio.Lock()
+
+    def _is_redis_configured(self) -> bool:
+        return bool(settings.REDIS_URL and settings.REDIS_URL.strip())
+
+    def _can_run_single_process(self) -> bool:
+        return (
+            not weather_redis_client.is_available
+            and not self._is_redis_configured()
+            and db_client.is_available
+        )
 
     @property
     def is_running(self) -> bool:
@@ -84,7 +292,9 @@ class WeatherScheduler:
         forecast_hours: int = 24,
     ) -> Optional[RainfallResponse]:
         """Fetch upstream weather for a single pilot cell, normalize, and store in Redis."""
-        if not weather_redis_client.is_available:
+        redis_available = weather_redis_client.is_available
+        single_process_mode = self._can_run_single_process()
+        if not redis_available and not single_process_mode:
             logger.warning(
                 "Refresh for cell '%s' skipped: Redis is unavailable and distributed coordination cannot be guaranteed.",
                 cell.cell_id,
@@ -92,9 +302,6 @@ class WeatherScheduler:
             return None
 
         now_utc = datetime.now(timezone.utc)
-        endpoint_url = open_meteo_provider.build_endpoint_url(
-            cell.latitude, cell.longitude, forecast_hours
-        )
         cache_key = open_meteo_provider.cache.make_key(
             cell.latitude, cell.longitude, forecast_hours
         )
@@ -110,7 +317,7 @@ class WeatherScheduler:
             return None
 
         # Check shared Redis daily quota cooldown across workers / restarts
-        if weather_redis_client.is_available:
+        if redis_available:
             shared_quota_err = await weather_redis_client.get_daily_quota_cooldown()
             if shared_quota_err is not None:
                 logger.warning(
@@ -150,14 +357,24 @@ class WeatherScheduler:
             if parsed.model_metadata is not None:
                 parsed.model_metadata.cell_id = cell.cell_id
 
-            # 1. Store in shared Redis layer
+            # 1. Store in shared Redis layer (non-fatal if Redis write fails)
             if weather_redis_client.is_available:
-                await weather_redis_client.set_snapshot(cell.cell_id, parsed)
+                try:
+                    await weather_redis_client.set_snapshot(cell.cell_id, parsed)
+                except Exception as exc:
+                    logger.warning(
+                        "Redis snapshot write failed for cell '%s': %s. Continuing with persistence.",
+                        cell.cell_id,
+                        type(exc).__name__,
+                    )
 
             # 2. Update local in-memory fallback cache
             open_meteo_provider.cache.set(cache_key, parsed, str(resp.url), cached_at=now_utc)
 
-            logger.info("Successfully refreshed and stored weather snapshot for cell '%s'.", cell.cell_id)
+            # 3. Persist forecast snapshot to PostgreSQL weather_observations (non-fatal)
+            await persist_weather_snapshot(cell.cell_id, parsed)
+
+            logger.info("Successfully refreshed weather snapshot for cell '%s'.", cell.cell_id)
             return parsed
 
         except httpx.HTTPStatusError as exc:
@@ -184,7 +401,7 @@ class WeatherScheduler:
 
         except Exception as exc:
             safe_err = f"Upstream forecast request failed: {type(exc).__name__}"
-            logger.warning("Scheduled refresh error for cell '%s': %s", cell.cell_id, exc)
+            logger.warning("Scheduled refresh error for cell '%s': %s", cell.cell_id, type(exc).__name__)
             open_meteo_provider.cache.set_failure(cache_key, safe_err, failed_at=now_utc)
             # CRITICAL: Preserve existing valid snapshot in Redis upon failure
             return None
@@ -193,28 +410,26 @@ class WeatherScheduler:
             if should_close:
                 await client.aclose()
 
-    async def refresh_all_cells(self, client: Optional[httpx.AsyncClient] = None) -> int:
-        """Execute scheduled weather ingestion for all registered pilot cells.
-
-        Returns count of successfully refreshed cells.
-        """
-        if not weather_redis_client.is_available:
-            logger.warning(
-                "Scheduled refresh skipped: Redis is unavailable and distributed coordination cannot be guaranteed."
-            )
-            return 0
-
-        cells = get_all_cells()
-        logger.info("Starting scheduled weather refresh for %d Navi Mumbai pilot cells.", len(cells))
+    async def _refresh_all_cells_unlocked(
+        self,
+        client: Optional[httpx.AsyncClient] = None,
+        cells: Optional[List[PilotCell]] = None,
+    ) -> int:
+        target_cells = cells if cells is not None else get_all_cells()
+        logger.info("Starting scheduled weather refresh for %d Navi Mumbai pilot cells.", len(target_cells))
         success_count = 0
 
-        for cell in cells:
+        for cell in target_cells:
             # Renew distributed lock lease before processing each cell
             if weather_redis_client.is_available:
                 await weather_redis_client.renew_lock(
                     SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
                 )
-            result = await self.refresh_cell(cell, client=client)
+            result = (
+                await self.refresh_cell(cell, client=client)
+                if client is not None
+                else await self.refresh_cell(cell)
+            )
             if result is not None:
                 success_count += 1
             # Micro-pause between cells to avoid burst requests to Open-Meteo
@@ -224,64 +439,126 @@ class WeatherScheduler:
         logger.info(
             "Scheduled weather refresh complete: %d/%d cells refreshed.",
             success_count,
-            len(cells),
+            len(target_cells),
         )
         return success_count
 
+    async def refresh_all_cells(self, client: Optional[httpx.AsyncClient] = None) -> int:
+        """Execute scheduled weather ingestion for all registered pilot cells.
+
+        Returns count of successfully refreshed cells.
+        """
+        if weather_redis_client.is_available:
+            return await self._refresh_all_cells_unlocked(client=client)
+
+        if self._can_run_single_process():
+            if self._local_lock.locked():
+                logger.debug("Local single-process scheduler lock already held. Skipping refresh.")
+                return 0
+            async with self._local_lock:
+                logger.info("Running scheduled weather refresh in single-process mode (REDIS_URL not configured).")
+                return await self._refresh_all_cells_unlocked(client=client)
+
+        logger.warning(
+            "Scheduled refresh skipped: Redis is unavailable and distributed coordination cannot be guaranteed."
+        )
+        return 0
+
+    async def _get_latest_db_observation_times(self) -> Dict[str, datetime]:
+        if not db_client.is_available:
+            return {}
+        try:
+            async with db_client.acquire() as conn:
+                rows = await conn.fetch(_GET_LATEST_OBSERVATIONS_SQL, WEATHER_FORECAST_SOURCE)
+            latest: Dict[str, datetime] = {}
+            for row in rows:
+                ts = row["last_observed_at"]
+                if isinstance(ts, datetime):
+                    latest[row["cell_id"]] = (
+                        ts.replace(tzinfo=timezone.utc)
+                        if ts.tzinfo is None
+                        else ts.astimezone(timezone.utc)
+                    )
+            return latest
+        except (asyncpg.PostgresError, OSError, RuntimeError) as exc:
+            logger.warning("Failed to query latest weather observations: %s", type(exc).__name__)
+            return {}
+
     async def check_and_initialize_snapshots(self) -> None:
-        """Check if any pilot cells are missing or outdated in Redis, and refresh them immediately."""
-        if not weather_redis_client.is_available:
+        """Check if any pilot cells are missing or outdated in Redis/DB, and refresh them immediately."""
+        redis_available = weather_redis_client.is_available
+        single_process_mode = self._can_run_single_process()
+        if not redis_available and not single_process_mode:
             logger.warning(
                 "Startup snapshot recovery skipped: Redis is unavailable and distributed coordination cannot be guaranteed."
             )
             return
 
         cells = get_all_cells()
-        cells_to_refresh: list[PilotCell] = []
+        cells_to_refresh: List[PilotCell] = []
         now_utc = datetime.now(timezone.utc)
         refresh_threshold = settings.WEATHER_REFRESH_INTERVAL_MINUTES * 60
 
-        for cell in cells:
-            snapshot = await weather_redis_client.get_snapshot(cell.cell_id)
-            if snapshot is None:
-                cells_to_refresh.append(cell)
-            else:
-                retrieved = snapshot.provider.retrieved_at
-                if retrieved is not None:
-                    retrieved_utc = (
-                        retrieved.replace(tzinfo=timezone.utc)
-                        if retrieved.tzinfo is None
-                        else retrieved.astimezone(timezone.utc)
-                    )
-                    age = (now_utc - retrieved_utc).total_seconds()
-                    if age > refresh_threshold:
-                        cells_to_refresh.append(cell)
-                else:
+        if redis_available:
+            for cell in cells:
+                snapshot = await weather_redis_client.get_snapshot(cell.cell_id)
+                if snapshot is None:
                     cells_to_refresh.append(cell)
+                else:
+                    retrieved = snapshot.provider.retrieved_at
+                    if retrieved is not None:
+                        retrieved_utc = (
+                            retrieved.replace(tzinfo=timezone.utc)
+                            if retrieved.tzinfo is None
+                            else retrieved.astimezone(timezone.utc)
+                        )
+                        age = (now_utc - retrieved_utc).total_seconds()
+                        if age > refresh_threshold:
+                            cells_to_refresh.append(cell)
+                    else:
+                        cells_to_refresh.append(cell)
 
-        if cells_to_refresh:
+            if not cells_to_refresh:
+                logger.info("Startup check: all %d pilot cells are present and fresh in Redis.", len(cells))
+                return
+
             logger.info(
                 "Startup recovery: %d pilot cells missing or outdated in Redis. Refreshing...",
                 len(cells_to_refresh),
             )
-            # Acquire lock before initializing/refreshing cells
             locked = await weather_redis_client.acquire_lock(
                 SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
             )
             if locked:
                 try:
-                    for cell in cells_to_refresh:
-                        await weather_redis_client.renew_lock(
-                            SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
-                        )
-                        await self.refresh_cell(cell)
-                        await asyncio.sleep(0.5)
+                    await self._refresh_all_cells_unlocked(cells=cells_to_refresh)
                 finally:
                     await weather_redis_client.release_lock(SCHEDULER_LOCK_KEY, self._worker_id)
             else:
                 logger.debug("Scheduler lock held by another worker during startup recovery. Skipping.")
-        else:
-            logger.info("Startup check: all %d pilot cells are present and fresh in Redis.", len(cells))
+            return
+
+        # Single-process DB-only mode (REDIS_URL not configured, DB available)
+        latest_times = await self._get_latest_db_observation_times()
+        for cell in cells:
+            last_obs = latest_times.get(cell.cell_id)
+            if last_obs is None or (now_utc - last_obs).total_seconds() > refresh_threshold:
+                cells_to_refresh.append(cell)
+
+        if not cells_to_refresh:
+            logger.info("Startup check: all %d pilot cells have recent weather_observations rows.", len(cells))
+            return
+
+        if self._local_lock.locked():
+            logger.debug("Local single-process scheduler lock already held during startup recovery. Skipping.")
+            return
+
+        logger.info(
+            "Startup recovery (single-process mode): %d pilot cells missing or outdated in DB. Refreshing...",
+            len(cells_to_refresh),
+        )
+        async with self._local_lock:
+            await self._refresh_all_cells_unlocked(cells=cells_to_refresh)
 
     async def _scheduler_loop(self) -> None:
         """Main periodic loop. Checks interval, coordinates lock, and triggers ingestion."""
@@ -289,7 +566,7 @@ class WeatherScheduler:
         try:
             await self.check_and_initialize_snapshots()
         except Exception as exc:
-            logger.warning("Error during initial weather snapshot check: %s", exc)
+            logger.warning("Error during initial weather snapshot check: %s", type(exc).__name__)
 
         # 2. Main periodic loop
         interval_seconds = max(60, settings.WEATHER_REFRESH_INTERVAL_MINUTES * 60)
@@ -310,25 +587,40 @@ class WeatherScheduler:
                 if not self._running:
                     break
 
-                # Attempt to acquire distributed lease lock
-                locked = await weather_redis_client.acquire_lock(
-                    SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
-                )
-                if locked:
-                    try:
-                        logger.info("Acquired scheduler lock. Executing periodic ingestion.")
-                        await asyncio.wait_for(self.refresh_all_cells(), timeout=75.0)
-                    except asyncio.TimeoutError:
-                        logger.warning("Scheduled refresh cycle exceeded 75.0s bounded execution deadline.")
-                    finally:
-                        await weather_redis_client.release_lock(SCHEDULER_LOCK_KEY, self._worker_id)
+                # Attempt distributed Redis lease lock when Redis is available
+                if weather_redis_client.is_available:
+                    locked = await weather_redis_client.acquire_lock(
+                        SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
+                    )
+                    if locked:
+                        try:
+                            logger.info("Acquired scheduler lock. Executing periodic ingestion.")
+                            await asyncio.wait_for(self._refresh_all_cells_unlocked(), timeout=75.0)
+                        except asyncio.TimeoutError:
+                            logger.warning("Scheduled refresh cycle exceeded 75.0s bounded execution deadline.")
+                        finally:
+                            await weather_redis_client.release_lock(SCHEDULER_LOCK_KEY, self._worker_id)
+                    else:
+                        logger.debug("Scheduler lock held by another worker. Skipping this cycle.")
+                elif self._can_run_single_process():
+                    if self._local_lock.locked():
+                        logger.debug("Local scheduler lock held. Skipping this cycle.")
+                    else:
+                        async with self._local_lock:
+                            try:
+                                logger.info("Executing periodic ingestion in single-process mode (no Redis).")
+                                await asyncio.wait_for(self._refresh_all_cells_unlocked(), timeout=75.0)
+                            except asyncio.TimeoutError:
+                                logger.warning("Scheduled refresh cycle exceeded 75.0s bounded execution deadline.")
                 else:
-                    logger.debug("Scheduler lock held by another worker. Skipping this cycle.")
+                    logger.warning(
+                        "Skipping periodic ingestion: Redis unavailable and single-process DB fallback ineligible."
+                    )
 
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.error("Unexpected error in WeatherScheduler loop: %s", exc, exc_info=True)
+                logger.error("Unexpected error in WeatherScheduler loop: %s", type(exc).__name__)
                 await asyncio.sleep(10)
 
 
