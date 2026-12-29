@@ -18,7 +18,7 @@ import logging
 import math
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import asyncpg
 import httpx
@@ -28,9 +28,10 @@ from app.db.client import db_client
 from app.schemas.rainfall import RainfallResponse
 from app.services.weather.grid import PilotCell, get_all_cells
 from app.services.weather.open_meteo import (
-    calculate_daily_quota_cooldown_seconds,
+    get_active_global_cooldown,
     open_meteo_provider,
     parse_open_meteo_response,
+    register_429_cooldown,
 )
 from app.services.weather.redis_client import weather_redis_client
 
@@ -292,6 +293,18 @@ class WeatherScheduler:
         forecast_hours: int = 24,
     ) -> Optional[RainfallResponse]:
         """Fetch upstream weather for a single pilot cell, normalize, and store in Redis."""
+        result, _ = await self._refresh_cell_with_status(
+            cell, client=client, forecast_hours=forecast_hours
+        )
+        return result
+
+    async def _refresh_cell_with_status(
+        self,
+        cell: PilotCell,
+        client: Optional[httpx.AsyncClient] = None,
+        forecast_hours: int = 24,
+    ) -> Tuple[Optional[RainfallResponse], bool]:
+        """Fetch a single cell and return (snapshot_or_none, hit_http_429)."""
         redis_available = weather_redis_client.is_available
         single_process_mode = self._can_run_single_process()
         if not redis_available and not single_process_mode:
@@ -299,14 +312,14 @@ class WeatherScheduler:
                 "Refresh for cell '%s' skipped: Redis is unavailable and distributed coordination cannot be guaranteed.",
                 cell.cell_id,
             )
-            return None
+            return None, False
 
         now_utc = datetime.now(timezone.utc)
         cache_key = open_meteo_provider.cache.make_key(
             cell.latitude, cell.longitude, forecast_hours
         )
 
-        # Check existing failure cooldown (e.g. active daily quota 429)
+        # Check existing failure cooldown (per-cell)
         active_failure = open_meteo_provider.cache.get_failure(cache_key, now=now_utc)
         if active_failure is not None:
             logger.warning(
@@ -314,18 +327,19 @@ class WeatherScheduler:
                 cell.cell_id,
                 active_failure[0],
             )
-            return None
+            return None, False
 
-        # Check shared Redis daily quota cooldown across workers / restarts
-        if redis_available:
-            shared_quota_err = await weather_redis_client.get_daily_quota_cooldown()
-            if shared_quota_err is not None:
-                logger.warning(
-                    "Skipping scheduled refresh for cell '%s': shared daily quota cooldown active: %s",
-                    cell.cell_id,
-                    shared_quota_err,
-                )
-                return None
+        # Check global cooldown (Redis shared first, then local in-memory fallback)
+        global_cooldown_err = await get_active_global_cooldown(
+            open_meteo_provider.cache, now=now_utc
+        )
+        if global_cooldown_err is not None:
+            logger.warning(
+                "Skipping scheduled refresh for cell '%s': global cooldown active: %s",
+                cell.cell_id,
+                global_cooldown_err,
+            )
+            return None, False
 
         should_close = False
         if client is None:
@@ -375,36 +389,46 @@ class WeatherScheduler:
             await persist_weather_snapshot(cell.cell_id, parsed)
 
             logger.info("Successfully refreshed weather snapshot for cell '%s'.", cell.cell_id)
-            return parsed
+            return parsed, False
 
         except httpx.HTTPStatusError as exc:
             resp = exc.response
             status_code = resp.status_code if resp is not None else 0
-            raw_text = resp.text[:200] if resp is not None else ""
+            try:
+                full_text = resp.text or "" if resp is not None else ""
+            except Exception:
+                full_text = ""
+            logged_body = full_text[:200]
             safe_err = f"Upstream forecast request failed: HTTP {status_code}"
             logger.warning(
                 "Scheduled refresh HTTP error for cell '%s': status=%s body=%s",
                 cell.cell_id,
                 status_code,
-                raw_text,
+                logged_body,
             )
 
-            is_daily_limit = status_code == 429 and "daily api request limit exceeded" in raw_text.lower()
-            cooldown = calculate_daily_quota_cooldown_seconds(now_utc) if is_daily_limit else None
+            if status_code == 429:
+                await register_429_cooldown(
+                    cache=open_meteo_provider.cache,
+                    cache_key=cache_key,
+                    response=resp,
+                    raw_text=full_text,
+                    now_utc=now_utc,
+                    safe_err=safe_err,
+                )
+                return None, True
             open_meteo_provider.cache.set_failure(
-                cache_key, safe_err, failed_at=now_utc, cooldown_seconds=cooldown
+                cache_key, safe_err, failed_at=now_utc
             )
-            if is_daily_limit and cooldown is not None and weather_redis_client.is_available:
-                await weather_redis_client.set_daily_quota_cooldown(cooldown, safe_err)
             # CRITICAL: Preserve existing valid snapshot in Redis upon failure
-            return None
+            return None, False
 
         except Exception as exc:
             safe_err = f"Upstream forecast request failed: {type(exc).__name__}"
             logger.warning("Scheduled refresh error for cell '%s': %s", cell.cell_id, type(exc).__name__)
             open_meteo_provider.cache.set_failure(cache_key, safe_err, failed_at=now_utc)
             # CRITICAL: Preserve existing valid snapshot in Redis upon failure
-            return None
+            return None, False
 
         finally:
             if should_close:
@@ -416,6 +440,20 @@ class WeatherScheduler:
         cells: Optional[List[PilotCell]] = None,
     ) -> int:
         target_cells = cells if cells is not None else get_all_cells()
+        now_utc = datetime.now(timezone.utc)
+
+        # Skip entire cycle immediately if a global cooldown is already active
+        global_cooldown_err = await get_active_global_cooldown(
+            open_meteo_provider.cache, now=now_utc
+        )
+        if global_cooldown_err is not None:
+            logger.warning(
+                "Skipping scheduled weather refresh cycle (%d cells): global cooldown active: %s",
+                len(target_cells),
+                global_cooldown_err,
+            )
+            return 0
+
         logger.info("Starting scheduled weather refresh for %d Navi Mumbai pilot cells.", len(target_cells))
         success_count = 0
 
@@ -425,13 +463,19 @@ class WeatherScheduler:
                 await weather_redis_client.renew_lock(
                     SCHEDULER_LOCK_KEY, self._worker_id, timeout_ms=SCHEDULER_LOCK_TTL_MS
                 )
-            result = (
-                await self.refresh_cell(cell, client=client)
+            result, rate_limited = (
+                await self._refresh_cell_with_status(cell, client=client)
                 if client is not None
-                else await self.refresh_cell(cell)
+                else await self._refresh_cell_with_status(cell)
             )
             if result is not None:
                 success_count += 1
+            elif rate_limited:
+                logger.warning(
+                    "Stopping remaining cells in refresh cycle after HTTP 429 on cell '%s'.",
+                    cell.cell_id,
+                )
+                break
             # Micro-pause between cells to avoid burst requests to Open-Meteo
             await asyncio.sleep(0.5)
 

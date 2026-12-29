@@ -13,8 +13,10 @@ NOT represent an exact physical measurement station or sensor location.
 """
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -230,6 +232,11 @@ class _CachedRainfallEntry:
     endpoint_url: str
 
 
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+GLOBAL_DAILY_QUOTA_KEY = "__global_daily_quota__"
+GLOBAL_RATE_LIMIT_KEY = "__global_rate_limit__"
+
+
 def calculate_daily_quota_cooldown_seconds(now: Optional[datetime] = None) -> float:
     """Calculate remaining seconds until the next 00:00 UTC."""
     current_time = now or datetime.now(timezone.utc)
@@ -244,6 +251,124 @@ def calculate_daily_quota_cooldown_seconds(now: Optional[datetime] = None) -> fl
         tzinfo=timezone.utc,
     )
     return max(0.0, (next_midnight_utc - current_time).total_seconds())
+
+
+def parse_retry_after_seconds(
+    header_value: Optional[str],
+    now: Optional[datetime] = None,
+    default_seconds: float = DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
+) -> float:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) into safe cooldown seconds.
+
+    Never returns less than a valid future Retry-After instruction.
+    Falls back to default_seconds when missing, invalid, non-positive, or in the past.
+    """
+    if not header_value or not isinstance(header_value, str):
+        return default_seconds
+
+    raw = header_value.strip()
+    if not raw:
+        return default_seconds
+
+    try:
+        seconds = int(raw)
+        return float(seconds) if seconds > 0 else default_seconds
+    except (ValueError, OverflowError):
+        pass
+
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    else:
+        current_time = current_time.astimezone(timezone.utc)
+
+    try:
+        target = parsedate_to_datetime(raw)
+        if target is None:
+            return default_seconds
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        else:
+            target = target.astimezone(timezone.utc)
+        remaining = (target - current_time).total_seconds()
+        if not math.isfinite(remaining) or remaining <= 0:
+            return default_seconds
+        return float(math.ceil(remaining))
+    except (ValueError, TypeError, OverflowError):
+        return default_seconds
+
+
+async def get_active_global_cooldown(
+    cache: "OpenMeteoCache", now: Optional[datetime] = None
+) -> Optional[str]:
+    """Return active global cooldown error from Redis (preferred) or local cache fallback."""
+    if weather_redis_client.is_available:
+        redis_err = await weather_redis_client.get_global_cooldown()
+        if redis_err is not None:
+            return redis_err
+    global_failure = cache.get_global_failure(now=now)
+    if global_failure is not None:
+        return global_failure[0]
+    return None
+
+
+async def register_429_cooldown(
+    cache: "OpenMeteoCache",
+    cache_key: str,
+    response: Optional[httpx.Response],
+    raw_text: str,
+    now_utc: datetime,
+    safe_err: str,
+) -> float:
+    """Activate daily-quota or generic rate-limit cooldown in Redis and local cache.
+
+    Returns the activated cooldown duration in seconds.
+    """
+    is_daily_limit = "daily api request limit exceeded" in raw_text.lower()
+    if is_daily_limit:
+        cooldown = calculate_daily_quota_cooldown_seconds(now_utc)
+        logger.warning(
+            "Daily quota cooldown activated for Open-Meteo: remaining_seconds=%.1f",
+            cooldown,
+        )
+        cache.set_failure(
+            cache_key, safe_err, failed_at=now_utc, cooldown_seconds=cooldown
+        )
+        cache.set_global_failure(
+            GLOBAL_DAILY_QUOTA_KEY,
+            safe_err,
+            failed_at=now_utc,
+            cooldown_seconds=cooldown,
+            entry=cache._failures.get(cache_key),
+        )
+        if weather_redis_client.is_available:
+            await weather_redis_client.set_daily_quota_cooldown(cooldown, safe_err)
+        return cooldown
+
+    retry_after_header = response.headers.get("Retry-After") if response is not None else None
+    global_cooldown = parse_retry_after_seconds(
+        retry_after_header, now=now_utc, default_seconds=float(cache.failure_cooldown_seconds)
+    )
+    # Preserve per-key cooldown_seconds=None when no Retry-After header is sent (defaults to 60s).
+    per_key_cooldown = global_cooldown if retry_after_header is not None else None
+    logger.info(
+        "Rate-limit cooldown activated for Open-Meteo: cooldown_seconds=%.1f retry_after=%r",
+        global_cooldown,
+        retry_after_header,
+    )
+    cache.set_failure(
+        cache_key, safe_err, failed_at=now_utc, cooldown_seconds=per_key_cooldown
+    )
+    cache.set_global_failure(
+        GLOBAL_RATE_LIMIT_KEY,
+        safe_err,
+        failed_at=now_utc,
+        cooldown_seconds=global_cooldown,
+        entry=cache._failures.get(cache_key),
+    )
+    if weather_redis_client.is_available:
+        await weather_redis_client.set_rate_limit_cooldown(global_cooldown, safe_err)
+    return global_cooldown
 
 
 @dataclass
@@ -334,6 +459,7 @@ class OpenMeteoCache:
         self.max_failure_entries = max_failure_entries
         self._entries: Dict[str, _CachedRainfallEntry] = {}
         self._failures: Dict[str, _FailureCooldownEntry] = {}
+        self._global_failures: Dict[str, _FailureCooldownEntry] = {}
 
     @staticmethod
     def make_key(latitude: float, longitude: float, forecast_hours: int) -> str:
@@ -450,10 +576,77 @@ class OpenMeteoCache:
             cooldown_seconds=cooldown_seconds,
         )
 
+    def set_global_failure(
+        self,
+        key: str,
+        error_message: str,
+        failed_at: Optional[datetime] = None,
+        cooldown_seconds: Optional[float] = None,
+        entry: Optional[_FailureCooldownEntry] = None,
+    ) -> None:
+        """Store a process-global failure cooldown (never evicted or shortened while active)."""
+        saved_time = failed_at or datetime.now(timezone.utc)
+        if saved_time.tzinfo is None:
+            saved_time = saved_time.replace(tzinfo=timezone.utc)
+        else:
+            saved_time = saved_time.astimezone(timezone.utc)
+
+        existing = self._global_failures.get(key)
+        if existing is not None:
+            existing_cd = (
+                existing.cooldown_seconds
+                if existing.cooldown_seconds is not None
+                else self.failure_cooldown_seconds
+            )
+            new_cd = (
+                cooldown_seconds
+                if cooldown_seconds is not None
+                else self.failure_cooldown_seconds
+            )
+            remaining_existing = existing_cd - (saved_time - existing.failed_at).total_seconds()
+            if remaining_existing >= new_cd:
+                return
+
+        self._global_failures[key] = (
+            entry
+            if entry is not None
+            else _FailureCooldownEntry(
+                error_message=error_message,
+                failed_at=saved_time,
+                cooldown_seconds=cooldown_seconds,
+            )
+        )
+
+    def get_global_failure(
+        self, now: Optional[datetime] = None
+    ) -> Optional[Tuple[str, datetime]]:
+        """Return active process-global cooldown (daily quota first, then rate limit)."""
+        current_time = now or datetime.now(timezone.utc)
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=timezone.utc)
+        else:
+            current_time = current_time.astimezone(timezone.utc)
+
+        for key in (GLOBAL_DAILY_QUOTA_KEY, GLOBAL_RATE_LIMIT_KEY):
+            entry = self._global_failures.get(key)
+            if entry is None:
+                continue
+            cooldown = (
+                entry.cooldown_seconds
+                if entry.cooldown_seconds is not None
+                else self.failure_cooldown_seconds
+            )
+            age = (current_time - entry.failed_at).total_seconds()
+            if age <= cooldown:
+                return entry.error_message, entry.failed_at
+            del self._global_failures[key]
+        return None
+
     def clear(self) -> None:
         """Clear all cached entries and failure cooldowns."""
         self._entries.clear()
         self._failures.clear()
+        self._global_failures.clear()
 
     @property
     def entry_count(self) -> int:
@@ -637,18 +830,17 @@ class OpenMeteoProvider:
                 endpoint_url, fail_err, latitude, longitude
             )
 
-        # Check shared Redis daily quota cooldown across workers / restarts
-        if weather_redis_client.is_available:
-            shared_quota_err = await weather_redis_client.get_daily_quota_cooldown()
-            if shared_quota_err is not None:
-                if cached is not None:
-                    cached_resp, _, cached_at = cached
-                    return _make_stale_response(
-                        cached_resp, cached_at, shared_quota_err, latitude, longitude
-                    )
-                return _make_unavailable_response(
-                    endpoint_url, shared_quota_err, latitude, longitude
+        # Check global cooldown (shared Redis first, then local in-memory fallback)
+        shared_cooldown_err = await get_active_global_cooldown(self.cache)
+        if shared_cooldown_err is not None:
+            if cached is not None:
+                cached_resp, _, cached_at = cached
+                return _make_stale_response(
+                    cached_resp, cached_at, shared_cooldown_err, latitude, longitude
                 )
+            return _make_unavailable_response(
+                endpoint_url, shared_cooldown_err, latitude, longitude
+            )
 
         # If upstream requests are disallowed (normal API request path):
         if not allow_upstream:
@@ -757,6 +949,18 @@ class OpenMeteoProvider:
                     endpoint_url, fail_err, latitude, longitude
                 )
 
+            # Re-check global cooldown under lock so concurrent callers for different cells stop after 429
+            shared_cooldown_err = await get_active_global_cooldown(self.cache)
+            if shared_cooldown_err is not None:
+                if cached is not None:
+                    cached_resp, _, cached_at = cached
+                    return _make_stale_response(
+                        cached_resp, cached_at, shared_cooldown_err, latitude, longitude
+                    )
+                return _make_unavailable_response(
+                    endpoint_url, shared_cooldown_err, latitude, longitude
+                )
+
             should_close = False
             if client is None:
                 client = httpx.AsyncClient(timeout=self.timeout_seconds)
@@ -810,22 +1014,19 @@ class OpenMeteoProvider:
                     if status_code
                     else "Upstream forecast request failed: HTTPStatusError"
                 )
-                is_daily_limit = (
-                    status_code == 429
-                    and "daily api request limit exceeded" in raw_text.lower()
-                )
-                cooldown = (
-                    calculate_daily_quota_cooldown_seconds(now_utc)
-                    if is_daily_limit
-                    else None
-                )
-                if is_daily_limit and cooldown is not None:
-                    logger.warning("Daily quota cooldown activated for Open-Meteo: remaining_seconds=%.1f", cooldown)
-                    if weather_redis_client.is_available:
-                        await weather_redis_client.set_daily_quota_cooldown(cooldown, safe_err)
-                self.cache.set_failure(
-                    cache_key, safe_err, failed_at=now_utc, cooldown_seconds=cooldown
-                )
+                if status_code == 429:
+                    await register_429_cooldown(
+                        cache=self.cache,
+                        cache_key=cache_key,
+                        response=resp,
+                        raw_text=raw_text,
+                        now_utc=now_utc,
+                        safe_err=safe_err,
+                    )
+                else:
+                    self.cache.set_failure(
+                        cache_key, safe_err, failed_at=now_utc
+                    )
 
                 # Serve stale cache if available
                 if cached is not None:

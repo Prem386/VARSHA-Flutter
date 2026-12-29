@@ -8,7 +8,10 @@ RESILIENCE GUARANTEES:
 - Never raises unhandled Redis exceptions to API callers or FastAPI request handlers.
 - Safe atomic distributed locks using Lua scripts for worker coordination.
 """
+import json
 import logging
+import math
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import redis.asyncio as aioredis
@@ -18,6 +21,11 @@ from app.core.config import settings
 from app.schemas.rainfall import RainfallResponse
 
 logger = logging.getLogger(__name__)
+
+DAILY_QUOTA_COOLDOWN_KEY = "weather:cooldown:daily_quota"
+RATE_LIMIT_COOLDOWN_KEY = "weather:cooldown:rate_limit"
+# Redis EX internally converts to milliseconds as signed int64.
+_MAX_REDIS_EX_SECONDS = 9_223_372_036_854_775
 
 # Atomic release script: only deletes if the lock token matches
 _RELEASE_LOCK_LUA = """
@@ -35,6 +43,17 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"""
+
+# Atomic rate-limit cooldown script: never shortens an existing active cooldown or overwrites no-TTL key
+_SET_RATE_LIMIT_COOLDOWN_LUA = """
+local current_ttl = redis.call("ttl", KEYS[1])
+local new_ttl = tonumber(ARGV[2])
+if current_ttl == -1 or current_ttl >= new_ttl then
+    return 0
+end
+redis.call("set", KEYS[1], ARGV[1], "EX", new_ttl)
+return 1
 """
 
 
@@ -202,10 +221,9 @@ class WeatherRedisClient:
         if not self.is_available or self._client is None:
             return False
 
-        key = "weather:cooldown:daily_quota"
-        ex = max(1, int(cooldown_seconds))
+        ex = max(1, math.ceil(cooldown_seconds))
         try:
-            await self._client.set(key, reason, ex=ex)
+            await self._client.set(DAILY_QUOTA_COOLDOWN_KEY, reason, ex=ex)
             logger.warning("Stored shared daily quota cooldown in Redis for %d seconds.", ex)
             return True
         except RedisError as exc:
@@ -217,12 +235,81 @@ class WeatherRedisClient:
         if not self.is_available or self._client is None:
             return None
 
-        key = "weather:cooldown:daily_quota"
         try:
-            return await self._client.get(key)
+            return await self._client.get(DAILY_QUOTA_COOLDOWN_KEY)
         except RedisError as exc:
             logger.warning("Failed to read daily quota cooldown from Redis: %s", exc)
             return None
+
+    async def set_rate_limit_cooldown(self, cooldown_seconds: float, reason: str) -> bool:
+        """Store shared Open-Meteo HTTP 429 generic rate-limit cooldown in Redis.
+
+        Uses an atomic Lua script so a shorter concurrent cooldown never overwrites
+        a longer active cooldown. Handles extreme Retry-After values safely without
+        OverflowError or silently shortening the requested duration.
+        """
+        if not self.is_available or self._client is None:
+            return False
+
+        ex = max(1, math.ceil(cooldown_seconds))
+        try:
+            expires_at = (datetime.now(timezone.utc) + timedelta(seconds=ex)).isoformat()
+        except OverflowError:
+            expires_at = datetime.max.replace(tzinfo=timezone.utc).isoformat()
+        payload = json.dumps({"reason": reason, "expires_at": expires_at})
+        try:
+            if ex > _MAX_REDIS_EX_SECONDS:
+                await self._client.set(RATE_LIMIT_COOLDOWN_KEY, payload)
+                logger.warning(
+                    "Stored shared rate-limit cooldown in Redis without TTL (extreme duration=%ds).",
+                    ex,
+                )
+                return True
+            updated = await self._client.eval(
+                _SET_RATE_LIMIT_COOLDOWN_LUA, 1, RATE_LIMIT_COOLDOWN_KEY, payload, ex
+            )
+            if updated:
+                logger.warning(
+                    "Stored shared rate-limit cooldown in Redis for %d seconds (until %s).",
+                    ex,
+                    expires_at,
+                )
+            else:
+                logger.info(
+                    "Preserved longer existing shared rate-limit cooldown in Redis (ignored %ds update).",
+                    ex,
+                )
+            return True
+        except RedisError as exc:
+            logger.warning("Failed to store rate-limit cooldown in Redis: %s", exc)
+            return False
+
+    async def get_rate_limit_cooldown(self) -> Optional[str]:
+        """Check if a shared Open-Meteo generic rate-limit cooldown is active in Redis."""
+        if not self.is_available or self._client is None:
+            return None
+
+        try:
+            raw = await self._client.get(RATE_LIMIT_COOLDOWN_KEY)
+            if not raw:
+                return None
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("reason"):
+                    return str(parsed["reason"])
+            except (ValueError, TypeError):
+                pass
+            return raw
+        except RedisError as exc:
+            logger.warning("Failed to read rate-limit cooldown from Redis: %s", exc)
+            return None
+
+    async def get_global_cooldown(self) -> Optional[str]:
+        """Check active shared Open-Meteo cooldown (daily quota first, then rate limit)."""
+        daily_err = await self.get_daily_quota_cooldown()
+        if daily_err is not None:
+            return daily_err
+        return await self.get_rate_limit_cooldown()
 
 
 # Global singleton client instance

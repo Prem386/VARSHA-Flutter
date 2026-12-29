@@ -166,7 +166,8 @@ async def test_scheduler_startup_recovery_refreshes_outdated_snapshots() -> None
          patch.object(weather_redis_client, "acquire_lock", new=AsyncMock(return_value=True)), \
          patch.object(weather_redis_client, "renew_lock", new=AsyncMock(return_value=True)), \
          patch.object(weather_redis_client, "release_lock", new=AsyncMock(return_value=True)), \
-         patch.object(scheduler, "refresh_cell", new=AsyncMock(side_effect=lambda c: refreshed_cells.append(c.cell_id))):
+         patch.object(weather_redis_client, "get_global_cooldown", new=AsyncMock(return_value=None)), \
+         patch.object(scheduler, "_refresh_cell_with_status", new=AsyncMock(side_effect=lambda c: (refreshed_cells.append(c.cell_id), False))):
 
         await scheduler.check_and_initialize_snapshots()
 
@@ -212,6 +213,7 @@ async def test_scheduler_slow_upstream_renews_lock() -> None:
              patch.object(weather_redis_client, "_client", MagicMock()), \
              patch.object(weather_redis_client, "set_snapshot", new=AsyncMock(return_value=True)), \
              patch.object(weather_redis_client, "get_daily_quota_cooldown", new=AsyncMock(return_value=None)), \
+             patch.object(weather_redis_client, "get_rate_limit_cooldown", new=AsyncMock(return_value=None)), \
              patch.object(weather_redis_client, "renew_lock", new=AsyncMock(side_effect=lambda k, t, **kwargs: renew_calls.append(t))):
 
             count = await scheduler.refresh_all_cells(client=client)
@@ -272,6 +274,7 @@ async def test_redis_recovery_allows_normal_scheduled_ingestion_to_resume() -> N
              patch.object(weather_redis_client, "renew_lock", new=AsyncMock(return_value=True)), \
              patch.object(weather_redis_client, "release_lock", new=AsyncMock(return_value=True)), \
              patch.object(weather_redis_client, "get_daily_quota_cooldown", new=AsyncMock(return_value=None)), \
+             patch.object(weather_redis_client, "get_rate_limit_cooldown", new=AsyncMock(return_value=None)), \
              patch.object(weather_redis_client, "set_snapshot", new=AsyncMock(side_effect=lambda cid, snap: stored_snapshots.append(cid))):
 
             resumed = await scheduler.refresh_all_cells(client=client)

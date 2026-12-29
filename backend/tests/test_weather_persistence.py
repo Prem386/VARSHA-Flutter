@@ -306,6 +306,7 @@ async def test_redis_available_retains_lease_lock_and_db_survives_redis_write_er
         with patch.object(weather_redis_client, "_is_available", True), \
              patch.object(weather_redis_client, "_client", MagicMock()), \
              patch.object(weather_redis_client, "get_daily_quota_cooldown", new=AsyncMock(return_value=None)), \
+             patch.object(weather_redis_client, "get_rate_limit_cooldown", new=AsyncMock(return_value=None)), \
              patch.object(weather_redis_client, "set_snapshot", new=AsyncMock(side_effect=RuntimeError("redis write boom"))), \
              patch.object(weather_redis_client, "acquire_lock", new=AsyncMock(side_effect=lambda k, t, **kw: acquire_calls.append(t) or True)), \
              patch.object(weather_redis_client, "renew_lock", new=AsyncMock(side_effect=lambda k, t, **kw: renew_calls.append(t) or True)), \
