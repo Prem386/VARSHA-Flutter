@@ -120,7 +120,8 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
         a.currentUserVote == b.currentUserVote &&
         a.confirmationCount == b.confirmationCount &&
         a.clearingCount == b.clearingCount &&
-        a.status == b.status;
+        a.status == b.status &&
+        a.isOwner == b.isOwner;
   }
 
   void _onVoteStatesChanged() {
@@ -401,8 +402,9 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
     final stColor = _statusColor(_report.status);
     final isActive = _report.status == HazardStatus.active;
     final canVote = isActive && !_votingDisabled;
-    final canManage =
-        isActive && !_votingDisabled && widget.hazardService.isLikelyOwned(_report.id);
+    final isOwner =
+        _voteState?.isOwner ?? widget.hazardService.isLikelyOwned(_report.id);
+    final canManage = isActive && !_votingDisabled && isOwner;
 
     return SafeArea(
       child: Padding(

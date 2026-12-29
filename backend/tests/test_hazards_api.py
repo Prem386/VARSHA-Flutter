@@ -399,6 +399,7 @@ def test_vote_hazard_confirm_and_clear_and_change_and_repeat():
                 "confirmation_count": 1,
                 "clearing_count": 0,
                 "status": "active",
+                "is_owner": None,
             }
             assert db.votes == {(report_id, user_id): 1}
             assert db.reports[report_id]["upvotes"] == 1
@@ -422,6 +423,7 @@ def test_vote_hazard_confirm_and_clear_and_change_and_repeat():
                 "confirmation_count": 0,
                 "clearing_count": 1,
                 "status": "active",
+                "is_owner": None,
             }
             assert db.votes == {(report_id, user_id): -1}
             assert db.reports[report_id]["upvotes"] == 0
@@ -937,7 +939,7 @@ class _FakeVoteSummaryConn:
 def test_get_hazard_votes_anonymous_returns_counts_without_user_vote():
     report_id = uuid4()
     conn = _FakeVoteSummaryConn(
-        report_row={"id": report_id, "status": "active"},
+        report_row={"id": report_id, "status": "active", "reporter_user_id": uuid4()},
         counts_row={"confirmation_count": 3, "clearing_count": 1},
         user_vote_row={"vote": 1},
     )
@@ -955,8 +957,54 @@ def test_get_hazard_votes_anonymous_returns_counts_without_user_vote():
         "confirmation_count": 3,
         "clearing_count": 1,
         "status": "active",
+        "is_owner": False,
     }
+    assert "reporter_user_id" not in resp.json()
     assert len(conn.calls) == 2  # report status + aggregate counts only
+
+
+def test_get_hazard_votes_authenticated_owner_returns_is_owner_true():
+    report_id = uuid4()
+    owner_id = uuid4()
+    user = AuthenticatedUser(
+        user_id=owner_id,
+        email="owner@example.com",
+        role="authenticated",
+        audience="authenticated",
+    )
+
+    async def _override():
+        return user
+
+    conn = _FakeVoteSummaryConn(
+        report_row={"id": report_id, "status": "active", "reporter_user_id": owner_id},
+        counts_row={"confirmation_count": 4, "clearing_count": 0},
+        user_vote_row={"vote": 1},
+    )
+    app.dependency_overrides[get_optional_current_user] = _override
+    try:
+        with (
+            mock.patch("app.api.routes.hazards.db_client._is_available", True),
+            mock.patch("app.api.routes.hazards.db_client._pool", object()),
+            mock.patch("app.api.routes.hazards.db_client.acquire", lambda: _fake_acquire(conn)),
+        ):
+            resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+    finally:
+        app.dependency_overrides.pop(get_optional_current_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {
+        "report_id": str(report_id),
+        "current_user_vote": "confirm",
+        "confirmation_count": 4,
+        "clearing_count": 0,
+        "status": "active",
+        "is_owner": True,
+    }
+    assert "reporter_user_id" not in body
+    assert "voter_user_id" not in body
+    assert "email" not in body
 
 
 def test_get_hazard_votes_authenticated_returns_own_vote_only():
@@ -972,7 +1020,7 @@ def test_get_hazard_votes_authenticated_returns_own_vote_only():
         return user
 
     conn = _FakeVoteSummaryConn(
-        report_row={"id": report_id, "status": "active"},
+        report_row={"id": report_id, "status": "active", "reporter_user_id": uuid4()},
         counts_row={"confirmation_count": 2, "clearing_count": 4},
         user_vote_row={"vote": -1},
     )
@@ -995,7 +1043,9 @@ def test_get_hazard_votes_authenticated_returns_own_vote_only():
         "confirmation_count": 2,
         "clearing_count": 4,
         "status": "active",
+        "is_owner": False,
     }
+    assert "reporter_user_id" not in body
     assert "voter_user_id" not in body
     assert "email" not in body
     assert conn.calls[2][1] == (report_id, user.user_id)
@@ -1014,7 +1064,7 @@ def test_get_hazard_votes_authenticated_no_vote_returns_null():
         return user
 
     conn = _FakeVoteSummaryConn(
-        report_row={"id": report_id, "status": "active"},
+        report_row={"id": report_id, "status": "active", "reporter_user_id": uuid4()},
         counts_row={"confirmation_count": 5, "clearing_count": 0},
         user_vote_row=None,
     )
@@ -1032,6 +1082,7 @@ def test_get_hazard_votes_authenticated_no_vote_returns_null():
     assert resp.status_code == 200
     assert resp.json()["current_user_vote"] is None
     assert resp.json()["confirmation_count"] == 5
+    assert resp.json()["is_owner"] is False
 
 
 def test_get_hazard_votes_not_found_returns_404():

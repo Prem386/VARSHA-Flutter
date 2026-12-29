@@ -88,6 +88,7 @@ class HazardVoteResponse(BaseModel):
     confirmation_count: int
     clearing_count: int
     status: HazardStatus
+    is_owner: Optional[bool] = None
 
 
 class HazardStatusUpdateRequest(BaseModel):

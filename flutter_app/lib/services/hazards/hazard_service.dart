@@ -263,10 +263,22 @@ class HazardService {
       if (currentBaseUrl == resolvedBaseUrl &&
           activeUserId == submittingUserId &&
           _voteRequestSeq[reportId] == seq) {
+        final previous = _voteStatesNotifier.value[reportId];
+        final merged = (result.isOwner == null && previous?.isOwner != null)
+            ? HazardVoteResponse(
+                reportId: result.reportId,
+                currentUserVote: result.currentUserVote,
+                confirmationCount: result.confirmationCount,
+                clearingCount: result.clearingCount,
+                status: result.status,
+                isOwner: previous!.isOwner,
+              )
+            : result;
         _voteStatesNotifier.value = {
           ..._voteStatesNotifier.value,
-          reportId: result,
+          reportId: merged,
         };
+        return merged;
       }
       return result;
     } catch (_) {

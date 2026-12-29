@@ -1569,4 +1569,276 @@ void main() {
       expect(find.text('Confirm (99)'), findsNothing);
     });
   });
+
+  group('Server-backed ownership detection', () {
+    testWidgets('shows owner actions when server returns is_owner true even without local ownership, persists on reopen, and survives POST vote', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'owner-user');
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/votes')) {
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': null,
+                'confirmation_count': 1,
+                'clearing_count': 0,
+                'status': 'active',
+                'is_owner': true,
+              }),
+              200,
+            );
+          }
+          if (req.method == 'POST' && req.url.path.endsWith('/vote')) {
+            // POST /vote omits is_owner; client must keep cached isOwner: true
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': 'confirm',
+                'confirmation_count': 2,
+                'clearing_count': 0,
+                'status': 'active',
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+      expect(service.isLikelyOwned(report.id), isFalse);
+
+      // Open #1 (simulates restart / report created on another device)
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('owner-open-1'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsOneWidget);
+      expect(find.text('Resolve'), findsOneWidget);
+      expect(find.text('Dismiss'), findsOneWidget);
+
+      // Voting (POST response omits is_owner) keeps owner actions visible
+      await tester.tap(find.text('Confirm (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (2)'), findsOneWidget);
+      expect(find.text('Owner Actions'), findsOneWidget);
+
+      // Reopen #2 keeps owner actions visible
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('owner-open-2'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsOneWidget);
+    });
+
+    testWidgets('hides owner actions when server returns is_owner false even if local fallback is true', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.method == 'POST' && req.url.path == '/api/v1/hazards') {
+            return http.Response(jsonEncode(_sampleReportJson()), 201);
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/votes')) {
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': null,
+                'confirmation_count': 0,
+                'clearing_count': 0,
+                'status': 'active',
+                'is_owner': false,
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = await service.createHazard(
+        const HazardCreateRequest(
+          hazardType: HazardType.floodedUnderpass,
+          severity: HazardSeverity.high,
+          latitude: 19.0771,
+          longitude: 72.9986,
+        ),
+        customBaseUrl: _testBaseUrl,
+      );
+      expect(service.isLikelyOwned(report.id), isTrue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsNothing);
+      expect(find.text('Resolve'), findsNothing);
+      expect(find.text('Dismiss'), findsNothing);
+    });
+
+    testWidgets('anonymous caller sees no owner actions and failed refresh preserves prior ownership state', (tester) async {
+      final auth = _FakeAuthService(signedIn: false, userId: null);
+      bool shouldFail = false;
+      bool serverIsOwner = false;
+
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/votes')) {
+            if (shouldFail) {
+              return http.Response(
+                jsonEncode({'detail': 'Temporary outage'}),
+                503,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': null,
+                'confirmation_count': 2,
+                'clearing_count': 1,
+                'status': 'active',
+                'is_owner': serverIsOwner,
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('anon-sheet'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsNothing);
+
+      // Sign in as owner -> refresh reveals owner actions
+      auth.signedIn = true;
+      auth.userId = 'owner-user';
+      serverIsOwner = true;
+      await tester.tap(find.byKey(const Key('refresh_votes_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsOneWidget);
+
+      // Failed refresh preserves prior owner state
+      shouldFail = true;
+      await tester.tap(find.byKey(const Key('refresh_votes_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsOneWidget);
+      expect(find.text('Temporary outage'), findsOneWidget);
+    });
+
+    testWidgets('switching account clears cached ownership state and switching report does not leak ownership', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'owner-user');
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.url.path.contains('/report-owned/votes')) {
+            return http.Response(
+              jsonEncode({
+                'report_id': 'report-owned',
+                'current_user_vote': null,
+                'confirmation_count': 1,
+                'clearing_count': 0,
+                'status': 'active',
+                'is_owner': auth.userId == 'owner-user',
+              }),
+              200,
+            );
+          }
+          if (req.url.path.contains('/report-other/votes')) {
+            return http.Response(
+              jsonEncode({
+                'report_id': 'report-other',
+                'current_user_vote': null,
+                'confirmation_count': 0,
+                'clearing_count': 0,
+                'status': 'active',
+                'is_owner': false,
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final ownedReport = _sampleReport(id: 'report-owned');
+      final otherReport = _sampleReport(id: 'report-other');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: ownedReport,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsOneWidget);
+
+      // Switching to another report hides owner actions
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: otherReport,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Owner Actions'), findsNothing);
+
+      // Switching account clears cached ownership state for report-owned
+      auth.userId = 'different-user';
+      expect(
+        service.getVoteState('report-owned', customBaseUrl: _testBaseUrl),
+        isNull,
+      );
+    });
+  });
 }

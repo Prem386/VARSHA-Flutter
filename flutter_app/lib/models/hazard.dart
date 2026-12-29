@@ -227,6 +227,7 @@ class HazardVoteResponse {
   final int confirmationCount;
   final int clearingCount;
   final HazardStatus status;
+  final bool? isOwner;
 
   const HazardVoteResponse({
     required this.reportId,
@@ -234,10 +235,12 @@ class HazardVoteResponse {
     required this.confirmationCount,
     required this.clearingCount,
     required this.status,
+    this.isOwner,
   });
 
   factory HazardVoteResponse.fromJson(Map<String, dynamic> json) {
     final rawVote = json['current_user_vote'];
+    final rawIsOwner = json['is_owner'];
     return HazardVoteResponse(
       reportId: json['report_id'] as String,
       currentUserVote: rawVote is String && rawVote.isNotEmpty
@@ -246,6 +249,7 @@ class HazardVoteResponse {
       confirmationCount: (json['confirmation_count'] as num).toInt(),
       clearingCount: (json['clearing_count'] as num).toInt(),
       status: HazardStatus.fromString(json['status'] as String),
+      isOwner: rawIsOwner is bool ? rawIsOwner : null,
     );
   }
 }

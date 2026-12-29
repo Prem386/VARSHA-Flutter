@@ -238,7 +238,7 @@ _VOTE_VALUE_MAP = {"confirm": 1, "clear": -1}
 _VOTE_NAME_MAP = {1: "confirm", -1: "clear"}
 
 _GET_REPORT_STATUS_SQL = """
-SELECT id, status
+SELECT id, status, reporter_user_id
 FROM hazard_reports
 WHERE id = $1
 """
@@ -336,6 +336,10 @@ async def get_hazard_votes(
                 )
                 if user_vote_row is not None:
                     current_user_vote = _VOTE_NAME_MAP.get(int(user_vote_row["vote"]))
+            is_owner = (
+                current_user is not None
+                and report["reporter_user_id"] == current_user.user_id
+            )
     except HTTPException:
         raise
     except (asyncpg.PostgresError, OSError, RuntimeError) as exc:
@@ -351,6 +355,7 @@ async def get_hazard_votes(
         confirmation_count=confirmation_count,
         clearing_count=clearing_count,
         status=report["status"],
+        is_owner=is_owner,
     )
 
 
