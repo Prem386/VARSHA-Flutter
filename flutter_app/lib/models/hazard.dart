@@ -219,28 +219,30 @@ class HazardCreateRequest {
   }
 }
 
-/// Response payload for `POST /api/v1/hazards/{report_id}/vote`.
+/// Response payload for `POST /api/v1/hazards/{report_id}/vote`
+/// and `GET /api/v1/hazards/{report_id}/votes`.
 class HazardVoteResponse {
   final String reportId;
-  final HazardVoteType currentUserVote;
+  final HazardVoteType? currentUserVote;
   final int confirmationCount;
   final int clearingCount;
   final HazardStatus status;
 
   const HazardVoteResponse({
     required this.reportId,
-    required this.currentUserVote,
+    this.currentUserVote,
     required this.confirmationCount,
     required this.clearingCount,
     required this.status,
   });
 
   factory HazardVoteResponse.fromJson(Map<String, dynamic> json) {
+    final rawVote = json['current_user_vote'];
     return HazardVoteResponse(
       reportId: json['report_id'] as String,
-      currentUserVote: HazardVoteType.fromString(
-        json['current_user_vote'] as String,
-      ),
+      currentUserVote: rawVote is String && rawVote.isNotEmpty
+          ? HazardVoteType.fromString(rawVote)
+          : null,
       confirmationCount: (json['confirmation_count'] as num).toInt(),
       clearingCount: (json['clearing_count'] as num).toInt(),
       status: HazardStatus.fromString(json['status'] as String),

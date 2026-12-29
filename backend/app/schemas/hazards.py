@@ -81,10 +81,10 @@ class HazardVoteRequest(BaseModel):
 
 
 class HazardVoteResponse(BaseModel):
-    """Result of submitting a vote on a community hazard report."""
+    """Result of submitting a vote or fetching the vote summary for a hazard report."""
 
     report_id: UUID
-    current_user_vote: HazardVoteType
+    current_user_vote: Optional[HazardVoteType] = None
     confirmation_count: int
     clearing_count: int
     status: HazardStatus

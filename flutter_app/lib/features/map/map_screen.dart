@@ -287,6 +287,7 @@ class _MapScreenState extends State<MapScreen> {
     _hazardFetchGeneration++;
     _pendingHazardCenter = null;
     _pendingHazardUserInitiated = false;
+    _hazardService.clearVoteStates();
     setState(() {
       _communityHazards = [];
       _lastHazardFetchCenter = null;

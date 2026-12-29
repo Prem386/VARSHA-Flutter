@@ -6,7 +6,7 @@ from uuid import UUID
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.core.auth import AuthenticatedUser, get_current_user
+from app.core.auth import AuthenticatedUser, get_current_user, get_optional_current_user
 from app.db.client import db_client
 from app.schemas.hazards import (
     DEFAULT_LIST_LIMIT,
@@ -235,6 +235,19 @@ async def list_hazards(
 
 
 _VOTE_VALUE_MAP = {"confirm": 1, "clear": -1}
+_VOTE_NAME_MAP = {1: "confirm", -1: "clear"}
+
+_GET_REPORT_STATUS_SQL = """
+SELECT id, status
+FROM hazard_reports
+WHERE id = $1
+"""
+
+_GET_USER_VOTE_SQL = """
+SELECT vote
+FROM hazard_votes
+WHERE report_id = $1 AND voter_user_id = $2
+"""
 
 _LOCK_REPORT_SQL = """
 SELECT id, status
@@ -274,6 +287,71 @@ UPDATE hazard_reports
 SET upvotes = $2, downvotes = $3, updated_at = NOW()
 WHERE id = $1
 """
+
+
+@router.get(
+    "/{report_id}/votes",
+    response_model=HazardVoteResponse,
+    summary="Get Community Hazard Vote Summary",
+    description=(
+        "Returns aggregate confirmation/clearing counts for a hazard report and, "
+        "when a valid Bearer token is provided, the caller's own vote."
+    ),
+    responses={
+        401: {"description": "Invalid or expired authentication token."},
+        404: {"description": "Hazard report not found."},
+        422: {"description": "Invalid report ID."},
+        503: {"description": "Database or authentication service unavailable."},
+    },
+)
+async def get_hazard_votes(
+    report_id: UUID,
+    current_user: Optional[AuthenticatedUser] = Depends(get_optional_current_user),
+) -> HazardVoteResponse:
+    if not db_client.is_available:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable.",
+        )
+
+    try:
+        async with db_client.acquire() as conn:
+            report = await conn.fetchrow(_GET_REPORT_STATUS_SQL, report_id)
+            if report is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Hazard report not found.",
+                )
+
+            counts = await conn.fetchrow(_COUNT_VOTES_SQL, report_id)
+            confirmation_count = int(counts["confirmation_count"]) if counts else 0
+            clearing_count = int(counts["clearing_count"]) if counts else 0
+
+            current_user_vote: Optional[str] = None
+            if current_user is not None:
+                user_vote_row = await conn.fetchrow(
+                    _GET_USER_VOTE_SQL,
+                    report_id,
+                    current_user.user_id,
+                )
+                if user_vote_row is not None:
+                    current_user_vote = _VOTE_NAME_MAP.get(int(user_vote_row["vote"]))
+    except HTTPException:
+        raise
+    except (asyncpg.PostgresError, OSError, RuntimeError) as exc:
+        logger.warning("Failed to fetch hazard vote summary: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable.",
+        ) from exc
+
+    return HazardVoteResponse(
+        report_id=report_id,
+        current_user_vote=current_user_vote,
+        confirmation_count=confirmation_count,
+        clearing_count=clearing_count,
+        status=report["status"],
+    )
 
 
 @router.post(

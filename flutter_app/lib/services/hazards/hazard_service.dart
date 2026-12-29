@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../core/config/app_config.dart';
@@ -20,6 +21,17 @@ class HazardService {
   // omits reporter_user_id; backend still enforces real ownership on PATCH /status.
   final Set<String> _ownedReportIds = <String>{};
   String? _trackedOwnerUserId;
+
+  // ponytail: caches server-confirmed vote responses in memory per user+backend
+  // because GET /api/v1/hazards omits vote counts and current_user_vote.
+  final ValueNotifier<Map<String, HazardVoteResponse>> _voteStatesNotifier =
+      ValueNotifier<Map<String, HazardVoteResponse>>(const {});
+  final Map<String, int> _voteRequestSeq = <String, int>{};
+  String? _trackedVoteUserId;
+  String? _trackedVoteBaseUrl;
+
+  ValueListenable<Map<String, HazardVoteResponse>> get voteStatesListenable =>
+      _voteStatesNotifier;
 
   static final HazardService shared = HazardService();
 
@@ -49,6 +61,32 @@ class HazardService {
   bool isLikelyOwned(String reportId) {
     _syncOwnerIdentity();
     return _ownedReportIds.contains(reportId);
+  }
+
+  void _syncVoteScope(String baseUrl) {
+    final currentUserId = _authService.isAuthenticated
+        ? _authService.currentUser?.id
+        : null;
+    if (_trackedVoteUserId != currentUserId || _trackedVoteBaseUrl != baseUrl) {
+      if (_voteStatesNotifier.value.isNotEmpty) {
+        _voteStatesNotifier.value = const {};
+      }
+      _voteRequestSeq.clear();
+      _trackedVoteUserId = currentUserId;
+      _trackedVoteBaseUrl = baseUrl;
+    }
+  }
+
+  HazardVoteResponse? getVoteState(String reportId, {String? customBaseUrl}) {
+    _syncVoteScope(_baseUrl(customBaseUrl));
+    return _voteStatesNotifier.value[reportId];
+  }
+
+  void clearVoteStates() {
+    if (_voteStatesNotifier.value.isNotEmpty) {
+      _voteStatesNotifier.value = const {};
+    }
+    _voteRequestSeq.clear();
   }
 
   Map<String, String> _jsonAuthHeaders() {
@@ -137,6 +175,54 @@ class HazardService {
     }
   }
 
+  /// Fetches aggregate vote counts and optional caller vote
+  /// (`GET /api/v1/hazards/{id}/votes`).
+  Future<HazardVoteResponse> fetchHazardVotes(
+    String reportId, {
+    String? customBaseUrl,
+  }) async {
+    final resolvedBaseUrl = _baseUrl(customBaseUrl);
+    _syncVoteScope(resolvedBaseUrl);
+    final requestingUserId = _authService.isAuthenticated
+        ? _authService.currentUser?.id
+        : null;
+    final seq = (_voteRequestSeq[reportId] ?? 0) + 1;
+    _voteRequestSeq[reportId] = seq;
+
+    final uri = Uri.parse(
+      '$resolvedBaseUrl/api/v1/hazards/$reportId/votes',
+    );
+    final response = await _send(
+      () => _httpClient.get(uri, headers: _authService.authHeaders()),
+      'Unable to refresh vote counts.',
+    );
+    _throwIfNotOk(response, const {200}, 'Failed to load vote counts.');
+
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Expected object');
+      }
+      final result = HazardVoteResponse.fromJson(decoded);
+      final currentBaseUrl = _baseUrl(customBaseUrl);
+      _syncVoteScope(currentBaseUrl);
+      final activeUserId = _authService.isAuthenticated
+          ? _authService.currentUser?.id
+          : null;
+      if (currentBaseUrl == resolvedBaseUrl &&
+          activeUserId == requestingUserId &&
+          _voteRequestSeq[reportId] == seq) {
+        _voteStatesNotifier.value = {
+          ..._voteStatesNotifier.value,
+          reportId: result,
+        };
+      }
+      return result;
+    } catch (_) {
+      throw const HazardApiException('Unexpected vote summary response format.');
+    }
+  }
+
   /// Submits or updates the user's vote (`POST /api/v1/hazards/{id}/vote`).
   Future<HazardVoteResponse> voteHazard({
     required String reportId,
@@ -144,8 +230,14 @@ class HazardService {
     String? customBaseUrl,
   }) async {
     _requireAuth();
+    final resolvedBaseUrl = _baseUrl(customBaseUrl);
+    _syncVoteScope(resolvedBaseUrl);
+    final submittingUserId = _authService.currentUser?.id;
+    final seq = (_voteRequestSeq[reportId] ?? 0) + 1;
+    _voteRequestSeq[reportId] = seq;
+
     final uri = Uri.parse(
-      '${_baseUrl(customBaseUrl)}/api/v1/hazards/$reportId/vote',
+      '$resolvedBaseUrl/api/v1/hazards/$reportId/vote',
     );
     final response = await _send(
       () => _httpClient.post(
@@ -162,7 +254,21 @@ class HazardService {
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('Expected object');
       }
-      return HazardVoteResponse.fromJson(decoded);
+      final result = HazardVoteResponse.fromJson(decoded);
+      final currentBaseUrl = _baseUrl(customBaseUrl);
+      _syncVoteScope(currentBaseUrl);
+      final activeUserId = _authService.isAuthenticated
+          ? _authService.currentUser?.id
+          : null;
+      if (currentBaseUrl == resolvedBaseUrl &&
+          activeUserId == submittingUserId &&
+          _voteRequestSeq[reportId] == seq) {
+        _voteStatesNotifier.value = {
+          ..._voteStatesNotifier.value,
+          reportId: result,
+        };
+      }
+      return result;
     } catch (_) {
       throw const HazardApiException('Unexpected vote response format.');
     }

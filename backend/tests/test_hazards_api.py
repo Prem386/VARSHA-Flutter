@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core.auth import AuthenticatedUser, get_current_user
+from app.core.auth import AuthenticatedUser, get_current_user, get_optional_current_user
 from app.db.migrate import MIGRATIONS_DIR, apply_migrations, list_migration_files
 from app.main import app
 from app.schemas.hazards import MAX_DESCRIPTION_LENGTH
@@ -914,3 +914,151 @@ def test_migration_004_adds_changed_by():
     ).read_text(encoding="utf-8")
     assert "ADD COLUMN IF NOT EXISTS changed_by UUID" in sql
     assert "REFERENCES" not in sql
+
+
+class _FakeVoteSummaryConn:
+    def __init__(self, report_row, counts_row, user_vote_row=None):
+        self.report_row = report_row
+        self.counts_row = counts_row
+        self.user_vote_row = user_vote_row
+        self.calls = []
+
+    async def fetchrow(self, query, *args):
+        self.calls.append((query, args))
+        if "FROM hazard_reports" in query:
+            return self.report_row
+        if "COUNT(*)" in query:
+            return self.counts_row
+        if "FROM hazard_votes" in query:
+            return self.user_vote_row
+        return None
+
+
+def test_get_hazard_votes_anonymous_returns_counts_without_user_vote():
+    report_id = uuid4()
+    conn = _FakeVoteSummaryConn(
+        report_row={"id": report_id, "status": "active"},
+        counts_row={"confirmation_count": 3, "clearing_count": 1},
+        user_vote_row={"vote": 1},
+    )
+    with (
+        mock.patch("app.api.routes.hazards.db_client._is_available", True),
+        mock.patch("app.api.routes.hazards.db_client._pool", object()),
+        mock.patch("app.api.routes.hazards.db_client.acquire", lambda: _fake_acquire(conn)),
+    ):
+        resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "report_id": str(report_id),
+        "current_user_vote": None,
+        "confirmation_count": 3,
+        "clearing_count": 1,
+        "status": "active",
+    }
+    assert len(conn.calls) == 2  # report status + aggregate counts only
+
+
+def test_get_hazard_votes_authenticated_returns_own_vote_only():
+    report_id = uuid4()
+    user = AuthenticatedUser(
+        user_id=uuid4(),
+        email="voter@example.com",
+        role="authenticated",
+        audience="authenticated",
+    )
+
+    async def _override():
+        return user
+
+    conn = _FakeVoteSummaryConn(
+        report_row={"id": report_id, "status": "active"},
+        counts_row={"confirmation_count": 2, "clearing_count": 4},
+        user_vote_row={"vote": -1},
+    )
+    app.dependency_overrides[get_optional_current_user] = _override
+    try:
+        with (
+            mock.patch("app.api.routes.hazards.db_client._is_available", True),
+            mock.patch("app.api.routes.hazards.db_client._pool", object()),
+            mock.patch("app.api.routes.hazards.db_client.acquire", lambda: _fake_acquire(conn)),
+        ):
+            resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+    finally:
+        app.dependency_overrides.pop(get_optional_current_user, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {
+        "report_id": str(report_id),
+        "current_user_vote": "clear",
+        "confirmation_count": 2,
+        "clearing_count": 4,
+        "status": "active",
+    }
+    assert "voter_user_id" not in body
+    assert "email" not in body
+    assert conn.calls[2][1] == (report_id, user.user_id)
+
+
+def test_get_hazard_votes_authenticated_no_vote_returns_null():
+    report_id = uuid4()
+    user = AuthenticatedUser(
+        user_id=uuid4(),
+        email="viewer@example.com",
+        role="authenticated",
+        audience="authenticated",
+    )
+
+    async def _override():
+        return user
+
+    conn = _FakeVoteSummaryConn(
+        report_row={"id": report_id, "status": "active"},
+        counts_row={"confirmation_count": 5, "clearing_count": 0},
+        user_vote_row=None,
+    )
+    app.dependency_overrides[get_optional_current_user] = _override
+    try:
+        with (
+            mock.patch("app.api.routes.hazards.db_client._is_available", True),
+            mock.patch("app.api.routes.hazards.db_client._pool", object()),
+            mock.patch("app.api.routes.hazards.db_client.acquire", lambda: _fake_acquire(conn)),
+        ):
+            resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+    finally:
+        app.dependency_overrides.pop(get_optional_current_user, None)
+
+    assert resp.status_code == 200
+    assert resp.json()["current_user_vote"] is None
+    assert resp.json()["confirmation_count"] == 5
+
+
+def test_get_hazard_votes_not_found_returns_404():
+    report_id = uuid4()
+    conn = _FakeVoteSummaryConn(report_row=None, counts_row=None)
+    with (
+        mock.patch("app.api.routes.hazards.db_client._is_available", True),
+        mock.patch("app.api.routes.hazards.db_client._pool", object()),
+        mock.patch("app.api.routes.hazards.db_client.acquire", lambda: _fake_acquire(conn)),
+    ):
+        resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+    assert resp.status_code == 404
+
+
+def test_get_hazard_votes_database_unavailable_returns_503():
+    report_id = uuid4()
+    with (
+        mock.patch("app.api.routes.hazards.db_client._is_available", False),
+        mock.patch("app.api.routes.hazards.db_client._pool", None),
+    ):
+        resp = TestClient(app).get(f"/api/v1/hazards/{report_id}/votes")
+    assert resp.status_code == 503
+
+
+def test_get_hazard_votes_invalid_auth_header_returns_401():
+    resp = TestClient(app).get(
+        f"/api/v1/hazards/{uuid4()}/votes",
+        headers={"Authorization": "Basic not-a-bearer-token"},
+    )
+    assert resp.status_code == 401

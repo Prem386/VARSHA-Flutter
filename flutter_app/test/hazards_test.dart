@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -61,8 +62,25 @@ class _FakeHazardService extends Fake implements HazardService {
   onFetch;
   final Future<CommunityHazardReport> Function(HazardCreateRequest req)?
   onCreate;
+  final ValueNotifier<Map<String, HazardVoteResponse>> _votes =
+      ValueNotifier<Map<String, HazardVoteResponse>>(const {});
 
   _FakeHazardService({required this.onFetch, this.onCreate});
+
+  @override
+  ValueListenable<Map<String, HazardVoteResponse>> get voteStatesListenable =>
+      _votes;
+
+  @override
+  HazardVoteResponse? getVoteState(String reportId, {String? customBaseUrl}) =>
+      _votes.value[reportId];
+
+  @override
+  void clearVoteStates() {
+    if (_votes.value.isNotEmpty) {
+      _votes.value = const {};
+    }
+  }
 
   @override
   Future<List<CommunityHazardReport>> fetchNearbyHazards({
@@ -1055,6 +1073,500 @@ void main() {
       expect(calls, 1); // still debouncing
       await tester.pump(const Duration(milliseconds: 600));
       expect(calls, 2);
+    });
+  });
+
+  group('Voting state sync', () {
+    testWidgets('updates immediately on confirm, change to clear, repeat vote, and persists on reopen', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      int confirmCount = 0;
+      int clearCount = 0;
+      String? currentVote;
+
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.url.path.endsWith('/vote')) {
+            final body = jsonDecode(req.body) as Map<String, dynamic>;
+            final next = body['vote'] as String;
+            if (currentVote == 'confirm' && next == 'clear') {
+              confirmCount--;
+              clearCount++;
+            } else if (currentVote == 'clear' && next == 'confirm') {
+              clearCount--;
+              confirmCount++;
+            } else if (currentVote == null) {
+              if (next == 'confirm') {
+                confirmCount++;
+              } else {
+                clearCount++;
+              }
+            }
+            currentVote = next;
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': next,
+                'confirmation_count': confirmCount,
+                'clearing_count': clearCount,
+                'status': 'active',
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+
+      // Open sheet #1
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('sheet-1'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+
+      // Confirm vote updates immediately
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (1)'), findsOneWidget);
+      expect(find.text('Clear (0)'), findsOneWidget);
+
+      // Repeat Confirm does not double-increment
+      await tester.tap(find.text('Confirm (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (1)'), findsOneWidget);
+      expect(find.text('Clear (0)'), findsOneWidget);
+
+      // Change Confirm -> Clear updates counts immediately
+      await tester.tap(find.text('Clear (0)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (0)'), findsOneWidget);
+      expect(find.text('Clear (1)'), findsOneWidget);
+
+      // Close and reopen sheet #2 — latest server-confirmed state visible immediately
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('sheet-2'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Confirm (0)'), findsOneWidget);
+      expect(find.text('Clear (1)'), findsOneWidget);
+    });
+
+    testWidgets('failed vote preserves previous counts and propagates successful vote to sibling sheets', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      bool shouldFail = false;
+
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.url.path.endsWith('/vote')) {
+            if (shouldFail) {
+              return http.Response(
+                jsonEncode({'detail': 'Temporary database error.'}),
+                503,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': 'confirm',
+                'confirmation_count': 4,
+                'clearing_count': 1,
+                'status': 'active',
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                Expanded(
+                  child: HazardDetailsSheet(
+                    key: const ValueKey('primary'),
+                    report: report,
+                    hazardService: service,
+                    authService: auth,
+                  ),
+                ),
+                Expanded(
+                  child: HazardDetailsSheet(
+                    key: const ValueKey('secondary'),
+                    report: report,
+                    hazardService: service,
+                    authService: auth,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      // Vote on primary sheet propagates to secondary immediately
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('primary')),
+          matching: find.text('Confirm'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (4)'), findsNWidgets(2));
+      expect(find.text('Clear (1)'), findsNWidgets(2));
+
+      // Failing vote attempt preserves previous counts on both sheets
+      shouldFail = true;
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('primary')),
+          matching: find.text('Clear (1)'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (4)'), findsNWidgets(2));
+      expect(find.text('Clear (1)'), findsNWidgets(2));
+      expect(find.text('Temporary database error.'), findsOneWidget);
+    });
+
+    test('vote cache clears on user switch and ignores stale out-of-order responses', () async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      final firstCompleter = Completer<http.Response>();
+      final secondCompleter = Completer<http.Response>();
+      int call = 0;
+
+      final service = HazardService(
+        httpClient: MockClient((_) {
+          call++;
+          return call == 1 ? firstCompleter.future : secondCompleter.future;
+        }),
+        authService: auth,
+      );
+
+      final firstFuture = service.voteHazard(
+        reportId: _testReportId,
+        vote: HazardVoteType.confirm,
+        customBaseUrl: _testBaseUrl,
+      );
+      final secondFuture = service.voteHazard(
+        reportId: _testReportId,
+        vote: HazardVoteType.clear,
+        customBaseUrl: _testBaseUrl,
+      );
+
+      // Newer response finishes first
+      secondCompleter.complete(
+        http.Response(
+          jsonEncode({
+            'report_id': _testReportId,
+            'current_user_vote': 'clear',
+            'confirmation_count': 0,
+            'clearing_count': 2,
+            'status': 'active',
+          }),
+          200,
+        ),
+      );
+      await secondFuture;
+
+      // Older response finishes later — must NOT overwrite cached state
+      firstCompleter.complete(
+        http.Response(
+          jsonEncode({
+            'report_id': _testReportId,
+            'current_user_vote': 'confirm',
+            'confirmation_count': 9,
+            'clearing_count': 0,
+            'status': 'active',
+          }),
+          200,
+        ),
+      );
+      await firstFuture;
+
+      final cached = service.getVoteState(
+        _testReportId,
+        customBaseUrl: _testBaseUrl,
+      );
+      expect(cached?.currentUserVote, HazardVoteType.clear);
+      expect(cached?.confirmationCount, 0);
+      expect(cached?.clearingCount, 2);
+
+      // Switching user clears cached vote state
+      auth.userId = 'user-b';
+      expect(
+        service.getVoteState(_testReportId, customBaseUrl: _testBaseUrl),
+        isNull,
+      );
+    });
+
+    testWidgets('opening and reopening a report always fetches fresh vote data and shows cross-device updates', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      int getVotesCalls = 0;
+      int serverConfirm = 1;
+      int serverClear = 0;
+      String? serverUserVote;
+
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/votes')) {
+            getVotesCalls++;
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': serverUserVote,
+                'confirmation_count': serverConfirm,
+                'clearing_count': serverClear,
+                'status': 'active',
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+
+      // Open #1 fetches fresh vote counts
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('open-1'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(getVotesCalls, 1);
+      expect(find.text('Confirm (1)'), findsOneWidget);
+      expect(find.text('Clear (0)'), findsOneWidget);
+
+      // Device B votes in the meantime
+      serverConfirm = 3;
+      serverClear = 2;
+      serverUserVote = 'clear';
+
+      // Reopen #2 shows cached briefly then updates with fresh server data
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              key: const ValueKey('open-2'),
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(getVotesCalls, 2);
+      expect(find.text('Confirm (3)'), findsOneWidget);
+      expect(find.text('Clear (2)'), findsOneWidget);
+    });
+
+    testWidgets('manual refresh updates counts, prevents duplicate requests, and preserves cache on failure', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      int getVotesCalls = 0;
+      bool shouldFail = false;
+      Completer<http.Response>? holdCompleter;
+
+      final service = HazardService(
+        httpClient: MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/votes')) {
+            getVotesCalls++;
+            if (holdCompleter != null) {
+              return holdCompleter.future;
+            }
+            if (shouldFail) {
+              return http.Response(
+                jsonEncode({'detail': 'Vote refresh unavailable.'}),
+                503,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'report_id': _testReportId,
+                'current_user_vote': getVotesCalls == 1 ? null : 'confirm',
+                'confirmation_count': getVotesCalls == 1 ? 1 : 5,
+                'clearing_count': getVotesCalls == 1 ? 0 : 2,
+                'status': 'active',
+              }),
+              200,
+            );
+          }
+          return http.Response('', 404);
+        }),
+        authService: auth,
+      );
+
+      final report = _sampleReport();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: report,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(getVotesCalls, 1);
+      expect(find.text('Confirm (1)'), findsOneWidget);
+      expect(find.text('Clear (0)'), findsOneWidget);
+
+      // Hold next manual refresh to verify duplicate simultaneous tap is blocked
+      holdCompleter = Completer<http.Response>();
+      await tester.tap(find.byKey(const Key('refresh_votes_button')));
+      await tester.pump();
+      expect(getVotesCalls, 2);
+      expect(
+        tester.widget<IconButton>(find.byKey(const Key('refresh_votes_button'))).onPressed,
+        isNull,
+      );
+
+      // Release in-flight refresh -> updates counts and user vote
+      holdCompleter.complete(
+        http.Response(
+          jsonEncode({
+            'report_id': _testReportId,
+            'current_user_vote': 'confirm',
+            'confirmation_count': 5,
+            'clearing_count': 2,
+            'status': 'active',
+          }),
+          200,
+        ),
+      );
+      holdCompleter = null;
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (5)'), findsOneWidget);
+      expect(find.text('Clear (2)'), findsOneWidget);
+
+      // Failed manual refresh keeps last valid counts and shows error + Retry
+      shouldFail = true;
+      await tester.tap(find.byKey(const Key('refresh_votes_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (5)'), findsOneWidget);
+      expect(find.text('Clear (2)'), findsOneWidget);
+      expect(find.text('Vote refresh unavailable.'), findsOneWidget);
+      expect(find.byKey(const Key('retry_refresh_votes_button')), findsOneWidget);
+    });
+
+    testWidgets('switching reports during in-flight vote refresh ignores stale response for previous report', (tester) async {
+      final auth = _FakeAuthService(signedIn: true, userId: 'user-a');
+      final reportACompleter = Completer<http.Response>();
+      final reportBCompleter = Completer<http.Response>();
+
+      final service = HazardService(
+        httpClient: MockClient((req) {
+          if (req.url.path.contains('/report-a/votes')) {
+            return reportACompleter.future;
+          }
+          if (req.url.path.contains('/report-b/votes')) {
+            return reportBCompleter.future;
+          }
+          return Future.value(http.Response('', 404));
+        }),
+        authService: auth,
+      );
+
+      final reportA = _sampleReport(id: 'report-a');
+      final reportB = _sampleReport(id: 'report-b');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: reportA,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Switch to report B before report A's request completes
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HazardDetailsSheet(
+              report: reportB,
+              hazardService: service,
+              authService: auth,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Report B responds first
+      reportBCompleter.complete(
+        http.Response(
+          jsonEncode({
+            'report_id': 'report-b',
+            'current_user_vote': 'clear',
+            'confirmation_count': 2,
+            'clearing_count': 7,
+            'status': 'active',
+          }),
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (2)'), findsOneWidget);
+      expect(find.text('Clear (7)'), findsOneWidget);
+
+      // Report A responds late — must NOT overwrite report B's displayed counts
+      reportACompleter.complete(
+        http.Response(
+          jsonEncode({
+            'report_id': 'report-a',
+            'current_user_vote': 'confirm',
+            'confirmation_count': 99,
+            'clearing_count': 0,
+            'status': 'active',
+          }),
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Confirm (2)'), findsOneWidget);
+      expect(find.text('Clear (7)'), findsOneWidget);
+      expect(find.text('Confirm (99)'), findsNothing);
     });
   });
 }

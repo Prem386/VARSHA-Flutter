@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/constants/app_colors.dart';
@@ -54,12 +56,15 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
   late CommunityHazardReport _report;
   HazardVoteResponse? _voteState;
   bool _isVoting = false;
+  bool _isRefreshingVotes = false;
   bool _votingDisabled = false;
   bool _isUpdatingStatus = false;
   bool _showHistory = false;
   bool _isLoadingHistory = false;
+  int _voteRefreshRequestId = 0;
   List<HazardStatusHistoryItem>? _history;
   String? _historyError;
+  String? _voteRefreshError;
   String? _actionMessage;
   String? _actionError;
 
@@ -67,6 +72,67 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
   void initState() {
     super.initState();
     _report = widget.report;
+    _voteState = widget.hazardService.getVoteState(_report.id);
+    widget.hazardService.voteStatesListenable.addListener(_onVoteStatesChanged);
+    unawaited(_refreshVotes(initialLoad: true));
+  }
+
+  @override
+  void didUpdateWidget(HazardDetailsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hazardService != widget.hazardService) {
+      oldWidget.hazardService.voteStatesListenable.removeListener(
+        _onVoteStatesChanged,
+      );
+      widget.hazardService.voteStatesListenable.addListener(
+        _onVoteStatesChanged,
+      );
+    }
+    if (oldWidget.report.id != widget.report.id ||
+        oldWidget.report.status != widget.report.status ||
+        oldWidget.hazardService != widget.hazardService) {
+      final reportChanged =
+          oldWidget.report.id != widget.report.id ||
+          oldWidget.hazardService != widget.hazardService;
+      _report = widget.report;
+      _voteState = widget.hazardService.getVoteState(_report.id);
+      if (reportChanged) {
+        _voteRefreshError = null;
+        _isRefreshingVotes = false;
+        _voteRefreshRequestId++;
+        unawaited(_refreshVotes(initialLoad: true));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.hazardService.voteStatesListenable.removeListener(
+      _onVoteStatesChanged,
+    );
+    super.dispose();
+  }
+
+  bool _sameVoteState(HazardVoteResponse? a, HazardVoteResponse? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.reportId == b.reportId &&
+        a.currentUserVote == b.currentUserVote &&
+        a.confirmationCount == b.confirmationCount &&
+        a.clearingCount == b.clearingCount &&
+        a.status == b.status;
+  }
+
+  void _onVoteStatesChanged() {
+    if (!mounted) return;
+    final latest = widget.hazardService.voteStatesListenable.value[_report.id];
+    if (_sameVoteState(latest, _voteState)) return;
+    setState(() {
+      _voteState = latest;
+      if (latest != null) {
+        _report = _report.copyWith(status: latest.status);
+      }
+    });
   }
 
   Color _severityColor(HazardSeverity severity) {
@@ -110,6 +176,63 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
     return mounted && signedIn == true && widget.authService.isAuthenticated;
   }
 
+  Future<void> _refreshVotes({bool initialLoad = false}) async {
+    if (_isRefreshingVotes) return;
+    final targetReportId = _report.id;
+    final previousStatus = _report.status;
+    final reqId = ++_voteRefreshRequestId;
+
+    if (initialLoad) {
+      _isRefreshingVotes = true;
+      _voteRefreshError = null;
+    } else {
+      setState(() {
+        _isRefreshingVotes = true;
+        _voteRefreshError = null;
+      });
+    }
+
+    try {
+      final latest = await widget.hazardService.fetchHazardVotes(
+        targetReportId,
+      );
+      if (!mounted ||
+          _report.id != targetReportId ||
+          reqId != _voteRefreshRequestId) {
+        return;
+      }
+      setState(() {
+        _voteState = latest;
+        _report = _report.copyWith(status: latest.status);
+        _isRefreshingVotes = false;
+        _voteRefreshError = null;
+      });
+      if (latest.status != previousStatus) {
+        widget.onReportUpdated?.call();
+      }
+    } on HazardApiException catch (e) {
+      if (!mounted ||
+          _report.id != targetReportId ||
+          reqId != _voteRefreshRequestId) {
+        return;
+      }
+      setState(() {
+        _isRefreshingVotes = false;
+        _voteRefreshError = e.message;
+      });
+    } catch (_) {
+      if (!mounted ||
+          _report.id != targetReportId ||
+          reqId != _voteRefreshRequestId) {
+        return;
+      }
+      setState(() {
+        _isRefreshingVotes = false;
+        _voteRefreshError = 'Unable to refresh vote counts.';
+      });
+    }
+  }
+
   Future<void> _submitVote(HazardVoteType vote) async {
     if (_isVoting || _isUpdatingStatus) return;
     if (!await _ensureSignedIn()) return;
@@ -118,9 +241,11 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
       _isVoting = true;
       _actionError = null;
       _actionMessage = null;
+      _voteRefreshError = null;
     });
 
     try {
+      final previousStatus = _report.status;
       final result = await widget.hazardService.voteHazard(
         reportId: _report.id,
         vote: vote,
@@ -134,6 +259,9 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
             ? 'Confirmed hazard is still present.'
             : 'Voted that hazard has cleared.';
       });
+      if (result.status != previousStatus) {
+        widget.onReportUpdated?.call();
+      }
     } on HazardApiException catch (e) {
       if (!mounted) return;
       if (e.statusCode == 409) {
@@ -300,10 +428,40 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
                       ),
                     ],
                   ),
-                  IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close, color: AppColors.textMuted),
-                    tooltip: 'Close',
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        key: const Key('refresh_votes_button'),
+                        onPressed:
+                            (_isRefreshingVotes ||
+                                _isVoting ||
+                                _isUpdatingStatus)
+                            ? null
+                            : () => _refreshVotes(),
+                        icon: _isRefreshingVotes
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.refresh,
+                                color: AppColors.textMuted,
+                              ),
+                        tooltip: 'Refresh votes',
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(
+                          Icons.close,
+                          color: AppColors.textMuted,
+                        ),
+                        tooltip: 'Close',
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -390,9 +548,50 @@ class _HazardDetailsSheetState extends State<HazardDetailsSheet> {
                   ),
                 ],
               ),
-              if (_isVoting || _isUpdatingStatus) ...[
+              if (_isVoting || _isUpdatingStatus || _isRefreshingVotes) ...[
                 const SizedBox(height: 8),
                 const LinearProgressIndicator(minHeight: 2),
+                if (_isRefreshingVotes && _voteState != null) ...[
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Updating vote counts...',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                ],
+              ],
+              if (_voteRefreshError != null) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _voteRefreshError!,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: AppColors.riskHigh,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      key: const Key('retry_refresh_votes_button'),
+                      onPressed: _isRefreshingVotes
+                          ? null
+                          : () => _refreshVotes(),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text(
+                        'Retry',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ],
+                ),
               ],
               if (_actionMessage != null) ...[
                 const SizedBox(height: 8),
