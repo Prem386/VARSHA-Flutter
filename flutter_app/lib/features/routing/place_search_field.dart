@@ -291,14 +291,18 @@ class _PlaceSearchFieldState extends State<PlaceSearchField> {
             ),
             const SizedBox(width: 8),
             // Endpoint Label
-            Text(
-              widget.label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: widget.isActiveTarget
-                    ? AppColors.amberText
-                    : AppColors.textPrimary,
+            Flexible(
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: widget.isActiveTarget
+                      ? AppColors.amberText
+                      : AppColors.textPrimary,
+                ),
               ),
             ),
             const SizedBox(width: 6),
@@ -347,6 +351,9 @@ class _PlaceSearchFieldState extends State<PlaceSearchField> {
                 tooltip: 'Clear ${widget.label.toLowerCase()}',
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: _clearInput,
               ),
             // Pick on Map action
@@ -361,6 +368,9 @@ class _PlaceSearchFieldState extends State<PlaceSearchField> {
               tooltip: widget.isActiveTarget ? 'Target Active' : 'Pick on Map',
               padding: EdgeInsets.zero,
               constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
               onPressed: () {
                 _removeOverlay();
                 _focusNode.unfocus();

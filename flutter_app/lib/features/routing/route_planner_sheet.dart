@@ -412,7 +412,10 @@ class RoutePlannerSheet extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 2,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
                         durationStr,
@@ -422,7 +425,6 @@ class RoutePlannerSheet extends StatelessWidget {
                           color: AppColors.textPrimary,
                         ),
                       ),
-                      const SizedBox(width: 6),
                       Text(
                         '($distanceStr)',
                         style: const TextStyle(
@@ -431,8 +433,7 @@ class RoutePlannerSheet extends StatelessWidget {
                           color: AppColors.textSecondary,
                         ),
                       ),
-                      if (category != null) ...[
-                        const SizedBox(width: 6),
+                      if (category != null)
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 5,
@@ -448,6 +449,8 @@ class RoutePlannerSheet extends StatelessWidget {
                                 : (score != null
                                       ? 'Sim: ${category.displayName} (${score.toInt()})'
                                       : 'Sim: ${category.displayName}'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 9,
                               fontWeight: FontWeight.w700,
@@ -455,7 +458,6 @@ class RoutePlannerSheet extends StatelessWidget {
                             ),
                           ),
                         ),
-                      ],
                     ],
                   ),
                   const SizedBox(height: 2),
@@ -483,6 +485,11 @@ class RoutePlannerSheet extends StatelessWidget {
                 color: AppColors.textSecondary,
               ),
               tooltip: 'Expand route details',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
               onPressed: onToggleExpand,
             ),
           ],

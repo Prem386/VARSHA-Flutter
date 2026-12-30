@@ -716,5 +716,141 @@ void main() {
       expect(find.byType(FloatingSearchPanel), findsOneWidget);
       expect(find.text('Where to?'), findsOneWidget);
     });
+
+    testWidgets('15. PlaceSearchField compact mode renders without overflow at 320px screen / 230px field width', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(640, 1280); // 320 logical px wide
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      bool cleared = false;
+      bool activated = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 230, // Matches inner width inside FloatingSearchPanel on a 320px screen
+                child: PlaceSearchField(
+                  label: 'Destination',
+                  tagLetter: 'B',
+                  placeholder: 'Search destination...',
+                  endpointType: RouteEndpointType.destination,
+                  value: const SelectedLocation(
+                    label: 'CBD Belapur Railway Station',
+                    coordinates: LatLng(19.0185, 73.0385),
+                  ),
+                  isActiveTarget: false,
+                  isCompact: true,
+                  onSelect: (_) {},
+                  onClear: () => cleared = true,
+                  onActivateTarget: () => activated = true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Destination'), findsOneWidget);
+      expect(find.byTooltip('Pick on Map'), findsOneWidget);
+      expect(find.byTooltip('Clear destination'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Pick on Map'));
+      await tester.pump();
+      expect(activated, isTrue);
+
+      await tester.tap(find.byTooltip('Clear destination'));
+      await tester.pump();
+      expect(cleared, isTrue);
+    });
+
+    testWidgets('16. Collapsed RoutePlannerSheet summary row renders without overflow at 360px width', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(720, 1600); // 360 logical px wide
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      bool toggled = false;
+      final longRoute = RoadRoute(
+        id: 'route-long',
+        label: 'Route 1 (Sion-Panvel Hwy)',
+        coordinates: const [
+          LatLng(19.1553, 72.9986),
+          LatLng(19.0185, 73.0385),
+        ],
+        distanceMeters: 48600,
+        durationSeconds: 6300, // 1 hr 45 min
+        engineEstimateNotice: 'Test notice',
+      );
+      const veryHighAssessment = RouteRiskAssessment(
+        routeId: 'route-long',
+        status: 'success',
+        result: RouteRiskScoreResult(
+          score: 100.0,
+          riskCategory: RouteRiskCategory.veryHigh,
+          evaluatedHazardCount: 4,
+          includedHazardCount: 4,
+          thresholdMeters: 100,
+          contributions: [],
+          summaryExplanation: 'Very high simulated risk',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.bottomCenter,
+              child: SizedBox(
+                width: 360,
+                height: 84,
+                child: RoutePlannerSheet(
+                  isExpanded: false,
+                  onToggleExpand: () => toggled = true,
+                  origin: const SelectedLocation(
+                    label: 'Airoli Station',
+                    coordinates: LatLng(19.1553, 72.9986),
+                  ),
+                  destination: const SelectedLocation(
+                    label: 'CBD Belapur Station',
+                    coordinates: LatLng(19.0185, 73.0385),
+                  ),
+                  isIdentical: false,
+                  routes: [longRoute],
+                  selectedRouteId: 'route-long',
+                  onSelectRoute: (_) {},
+                  routeStatus: RouteStatus.success,
+                  routeError: null,
+                  onPlanRoute: () {},
+                  onClearRoute: () {},
+                  riskAssessments: const {'route-long': veryHighAssessment},
+                  selectedScenarioId: DemoScenarioId.baseline,
+                  onSelectScenario: (_) {},
+                  onSelectOrigin: (_) {},
+                  onSelectDestination: (_) {},
+                  communityHazardsStale: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('1 hr 45 min'), findsOneWidget);
+      expect(find.text('(48.6 km)'), findsOneWidget);
+      expect(find.textContaining('Sim: Very High'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Expand route details'));
+      await tester.pump();
+      expect(toggled, isTrue);
+    });
   });
 }
