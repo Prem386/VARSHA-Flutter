@@ -96,6 +96,30 @@ bool validateRouteEndpoints(
   return startDist <= toleranceMeters && endDist <= toleranceMeters;
 }
 
+const int _maxRouteDistinctSamples = 25;
+const double _routeDistinctDivergenceMeters = 75.0;
+
+List<LatLng> _sampleRouteCoordinates(List<LatLng> coords) {
+  if (coords.length <= _maxRouteDistinctSamples) return coords;
+  final sampled = <LatLng>[];
+  final lastIndex = coords.length - 1;
+  for (int i = 0; i < _maxRouteDistinctSamples; i++) {
+    final idx = ((i * lastIndex) / (_maxRouteDistinctSamples - 1)).round();
+    sampled.add(coords[idx]);
+  }
+  return sampled;
+}
+
+bool _hasLateralDivergence(List<LatLng> source, List<LatLng> target) {
+  for (final pt in _sampleRouteCoordinates(source)) {
+    final dist = calculateHazardRouteDistanceMeters(pt, target);
+    if (dist.isFinite && dist > _routeDistinctDivergenceMeters) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Checks whether two routes represent distinct physical paths.
 bool isRouteDistinct(RoadRoute routeA, RoadRoute routeB) {
   if (routeA.coordinates.length < 2 || routeB.coordinates.length < 2) return false;
@@ -120,10 +144,8 @@ bool isRouteDistinct(RoadRoute routeA, RoadRoute routeB) {
     return true;
   }
 
-  // Midpoint divergence check
-  final midA = routeA.coordinates[routeA.coordinates.length ~/ 2];
-  final midB = routeB.coordinates[routeB.coordinates.length ~/ 2];
-  final midDist = calculatePointToPointDistanceMeters(midA, midB);
-
-  return midDist > 75;
+  // Bidirectional sampled-geometry divergence check (handles differing point
+  // counts and detours near origin, midpoint, or destination).
+  return _hasLateralDivergence(routeA.coordinates, routeB.coordinates) ||
+      _hasLateralDivergence(routeB.coordinates, routeA.coordinates);
 }

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 import '../../core/config/app_config.dart';
@@ -7,17 +8,54 @@ import '../../core/errors/app_exceptions.dart';
 import '../../models/route.dart';
 import 'corridors.dart';
 
+/// Diagnostic summary captured from the most recent [OsrmService.fetchRoadRoutes] call.
+class OsrmDiagnostics {
+  final int rawRoutesReceived;
+  final int rejectedByParse;
+  final int rejectedByEndpoints;
+  final int rejectedByDistinctness;
+  final int validNativeRoutesRetained;
+  final bool fallbackAttempted;
+  final int fallbackRoutesAccepted;
+  final String? fallbackError;
+
+  const OsrmDiagnostics({
+    required this.rawRoutesReceived,
+    required this.rejectedByParse,
+    required this.rejectedByEndpoints,
+    required this.rejectedByDistinctness,
+    required this.validNativeRoutesRetained,
+    required this.fallbackAttempted,
+    required this.fallbackRoutesAccepted,
+    this.fallbackError,
+  });
+
+  @override
+  String toString() =>
+      'raw=$rawRoutesReceived, rejectedParse=$rejectedByParse, '
+      'rejectedEndpoints=$rejectedByEndpoints, '
+      'rejectedDuplicate=$rejectedByDistinctness, retainedNative=$validNativeRoutesRetained, '
+      'fallbackAttempted=$fallbackAttempted, fallbackAccepted=$fallbackRoutesAccepted'
+      '${fallbackError != null ? ', fallbackError=$fallbackError' : ''}';
+}
+
 class OsrmService {
   final http.Client _client;
+  OsrmDiagnostics? lastDiagnostics;
 
   OsrmService({http.Client? client}) : _client = client ?? http.Client();
+
+  void _recordDiagnostics(OsrmDiagnostics diagnostics) {
+    lastDiagnostics = diagnostics;
+    if (kDebugMode) {
+      debugPrint('[OSRM] $diagnostics');
+    }
+  }
 
   RoadRoute? _parseRouteItem(
     Map<String, dynamic> routeItem,
     String id,
     String label,
-    LatLng origin,
-    LatLng destination,
   ) {
     final distance = (routeItem['distance'] as num?)?.toDouble();
     final duration = (routeItem['duration'] as num?)?.toDouble();
@@ -47,7 +85,7 @@ class OsrmService {
 
     if (latLngs.length < 2) return null;
 
-    final candidate = RoadRoute(
+    return RoadRoute(
       id: id,
       label: label,
       coordinates: latLngs,
@@ -55,12 +93,6 @@ class OsrmService {
       durationSeconds: duration,
       engineEstimateNotice: PilotConstants.osrmEstimateNotice,
     );
-
-    if (!validateRouteEndpoints(candidate, origin, destination)) {
-      return null;
-    }
-
-    return candidate;
   }
 
   /// Retrieves driving routes from OSRM router with parallel corridor fallback.
@@ -69,6 +101,7 @@ class OsrmService {
     LatLng destination, {
     String? customBaseUrl,
   }) async {
+    lastDiagnostics = null;
     final baseUrl = (customBaseUrl ?? AppConfig.osrmRouterUrl).replaceAll(RegExp(r'/+$'), '');
 
     final coordsParam =
@@ -111,28 +144,64 @@ class OsrmService {
 
     final rawRoutes = primaryData['routes'] as List<dynamic>?;
     if (rawRoutes == null || rawRoutes.isEmpty) {
+      _recordDiagnostics(
+        const OsrmDiagnostics(
+          rawRoutesReceived: 0,
+          rejectedByParse: 0,
+          rejectedByEndpoints: 0,
+          rejectedByDistinctness: 0,
+          validNativeRoutesRetained: 0,
+          fallbackAttempted: false,
+          fallbackRoutesAccepted: 0,
+        ),
+      );
       throw const RoutingException('Routing service returned no route options.');
     }
 
+    int rejectedByParse = 0;
+    int rejectedByEndpoints = 0;
+    int rejectedByDistinctness = 0;
     final validNativeRoutes = <RoadRoute>[];
     for (int i = 0; i < rawRoutes.length; i++) {
-      final item = rawRoutes[i] as Map<String, dynamic>;
+      final item = rawRoutes[i];
+      if (item is! Map<String, dynamic>) {
+        rejectedByParse++;
+        continue;
+      }
       final candidate = _parseRouteItem(
         item,
         'osrm-route-${i + 1}',
         'Route ${i + 1}',
-        origin,
-        destination,
       );
-      if (candidate != null) {
-        final isDuplicate = validNativeRoutes.any((r) => !isRouteDistinct(r, candidate));
-        if (!isDuplicate) {
-          validNativeRoutes.add(candidate);
-        }
+      if (candidate == null) {
+        rejectedByParse++;
+        continue;
+      }
+      if (!validateRouteEndpoints(candidate, origin, destination)) {
+        rejectedByEndpoints++;
+        continue;
+      }
+      final isDuplicate =
+          validNativeRoutes.any((r) => !isRouteDistinct(r, candidate));
+      if (isDuplicate) {
+        rejectedByDistinctness++;
+      } else {
+        validNativeRoutes.add(candidate);
       }
     }
 
     if (validNativeRoutes.isEmpty) {
+      _recordDiagnostics(
+        OsrmDiagnostics(
+          rawRoutesReceived: rawRoutes.length,
+          rejectedByParse: rejectedByParse,
+          rejectedByEndpoints: rejectedByEndpoints,
+          rejectedByDistinctness: rejectedByDistinctness,
+          validNativeRoutesRetained: 0,
+          fallbackAttempted: false,
+          fallbackRoutesAccepted: 0,
+        ),
+      );
       throw const RoutingException(
         'Routing service returned no usable route options within expected endpoint tolerance.',
       );
@@ -144,6 +213,17 @@ class OsrmService {
       for (int i = 1; i < validNativeRoutes.length; i++) {
         validNativeRoutes[i].label = 'Route ${i + 1} (Alternative)';
       }
+      _recordDiagnostics(
+        OsrmDiagnostics(
+          rawRoutesReceived: rawRoutes.length,
+          rejectedByParse: rejectedByParse,
+          rejectedByEndpoints: rejectedByEndpoints,
+          rejectedByDistinctness: rejectedByDistinctness,
+          validNativeRoutesRetained: validNativeRoutes.length,
+          fallbackAttempted: false,
+          fallbackRoutesAccepted: 0,
+        ),
+      );
       return validNativeRoutes;
     }
 
@@ -152,10 +232,22 @@ class OsrmService {
     final corridor = findMatchingCorridor(origin, destination);
     if (corridor == null) {
       primaryRoute.label = 'Primary Road Route';
+      _recordDiagnostics(
+        OsrmDiagnostics(
+          rawRoutesReceived: rawRoutes.length,
+          rejectedByParse: rejectedByParse,
+          rejectedByEndpoints: rejectedByEndpoints,
+          rejectedByDistinctness: rejectedByDistinctness,
+          validNativeRoutesRetained: 1,
+          fallbackAttempted: false,
+          fallbackRoutesAccepted: 0,
+        ),
+      );
       return [primaryRoute];
     }
 
     // Attempt corridor via-point query
+    String? fallbackError;
     try {
       final via = corridor.viaWaypoint;
       final viaCoordsParam =
@@ -165,20 +257,30 @@ class OsrmService {
       );
 
       final viaResponse = await _client.get(viaUri).timeout(const Duration(seconds: 10));
-      if (viaResponse.statusCode == 200) {
+      if (viaResponse.statusCode != 200) {
+        fallbackError = 'HTTP ${viaResponse.statusCode}';
+      } else {
         final viaData = jsonDecode(viaResponse.body) as Map<String, dynamic>;
         final viaRoutes = viaData['routes'] as List<dynamic>?;
-        if (viaRoutes != null && viaRoutes.isNotEmpty) {
-          final rawViaItem = viaRoutes.first as Map<String, dynamic>;
-          final candidateVia = _parseRouteItem(
-            rawViaItem,
-            'osrm-route-2',
-            'Route 2 (${corridor.alternativeLabel})',
-            origin,
-            destination,
-          );
+        if (viaRoutes == null || viaRoutes.isEmpty) {
+          fallbackError = 'No fallback routes returned';
+        } else {
+          final rawViaItem = viaRoutes.first;
+          final candidateVia = rawViaItem is Map<String, dynamic>
+              ? _parseRouteItem(
+                  rawViaItem,
+                  'osrm-route-fallback',
+                  'Route 2 (${corridor.alternativeLabel})',
+                )
+              : null;
 
-          if (candidateVia != null && isRouteDistinct(primaryRoute, candidateVia)) {
+          if (candidateVia == null) {
+            fallbackError = 'Malformed fallback route';
+          } else if (!validateRouteEndpoints(candidateVia, origin, destination)) {
+            fallbackError = 'Rejected by endpoint validation';
+          } else if (!isRouteDistinct(primaryRoute, candidateVia)) {
+            fallbackError = 'Rejected as duplicate';
+          } else {
             primaryRoute.label = 'Route 1 (${corridor.primaryLabel})';
             primaryRoute.corridorName = corridor.name;
 
@@ -187,14 +289,38 @@ class OsrmService {
             candidateVia.engineEstimateNotice =
                 'Via-waypoint candidate route along ${corridor.viaName}. Duration does not reflect live traffic or monsoon hazard delays.';
 
+            _recordDiagnostics(
+              OsrmDiagnostics(
+                rawRoutesReceived: rawRoutes.length,
+                rejectedByParse: rejectedByParse,
+                rejectedByEndpoints: rejectedByEndpoints,
+                rejectedByDistinctness: rejectedByDistinctness,
+                validNativeRoutesRetained: 1,
+                fallbackAttempted: true,
+                fallbackRoutesAccepted: 1,
+              ),
+            );
             return [primaryRoute, candidateVia];
           }
         }
       }
-    } catch (_) {
+    } catch (err) {
       // Fallback failure must not break primary route
+      fallbackError = err.runtimeType.toString();
     }
 
+    _recordDiagnostics(
+      OsrmDiagnostics(
+        rawRoutesReceived: rawRoutes.length,
+        rejectedByParse: rejectedByParse,
+        rejectedByEndpoints: rejectedByEndpoints,
+        rejectedByDistinctness: rejectedByDistinctness,
+        validNativeRoutesRetained: 1,
+        fallbackAttempted: true,
+        fallbackRoutesAccepted: 0,
+        fallbackError: fallbackError,
+      ),
+    );
     primaryRoute.label = 'Primary Road Route';
     return [primaryRoute];
   }
