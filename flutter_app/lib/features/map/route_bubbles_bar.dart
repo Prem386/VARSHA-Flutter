@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/constants/app_colors.dart';
 import '../../models/risk_assessment.dart';
 import '../../models/route.dart';
+import '../../services/routing/route_community_hazards.dart';
 
 /// Horizontally scrollable row of compact alternative route bubbles.
 /// Inspired by Google Maps Android navigation selector.
@@ -11,6 +12,7 @@ class RouteBubblesBar extends StatelessWidget {
   final String? selectedRouteId;
   final ValueChanged<String> onSelectRoute;
   final Map<String, RouteRiskAssessment>? riskAssessments;
+  final Map<String, RouteCommunityExposure>? communityExposures;
 
   const RouteBubblesBar({
     super.key,
@@ -18,6 +20,7 @@ class RouteBubblesBar extends StatelessWidget {
     required this.selectedRouteId,
     required this.onSelectRoute,
     this.riskAssessments,
+    this.communityExposures,
   });
 
   @override
@@ -56,6 +59,11 @@ class RouteBubblesBar extends StatelessWidget {
           final assessment = riskAssessments?[r.id];
           final category = assessment?.result?.riskCategory;
           final score = assessment?.result?.score;
+          final exposure = communityExposures?[r.id];
+          final hasCommunityReports =
+              exposure != null &&
+              exposure.isEvaluated &&
+              exposure.hasCommunityReports;
 
           final isFastest = r.durationSeconds == minDuration;
           final isSafer = minRiskScore != null && score == minRiskScore;
@@ -83,7 +91,7 @@ class RouteBubblesBar extends StatelessWidget {
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
+                  horizontal: 9,
                   vertical: 6,
                 ),
                 decoration: BoxDecoration(
@@ -137,10 +145,10 @@ class RouteBubblesBar extends StatelessWidget {
                       ),
                     ),
                     if (category != null) ...[
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 4),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
+                          horizontal: 4,
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
@@ -149,12 +157,40 @@ class RouteBubblesBar extends StatelessWidget {
                         ),
                         child: Text(
                           category == RouteRiskCategory.none
-                              ? 'Clear'
-                              : category.displayName,
+                              ? 'Sim: Clear'
+                              : 'Sim: ${category.displayName}',
                           style: TextStyle(
-                            fontSize: 10,
+                            fontSize: 9,
                             fontWeight: FontWeight.w700,
                             color: categoryColor,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (hasCommunityReports) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: (exposure.directHitCount > 0 ||
+                                  exposure.highSeverityCount > 0
+                              ? AppColors.riskHigh
+                              : AppColors.amber)
+                              .withAlpha(26),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${exposure.warnings.length} rep',
+                          style: TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w800,
+                            color: exposure.directHitCount > 0 ||
+                                    exposure.highSeverityCount > 0
+                                ? AppColors.riskHigh
+                                : AppColors.amberText,
                           ),
                         ),
                       ),
@@ -192,7 +228,7 @@ class RouteBubblesBar extends StatelessWidget {
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: const Text(
-                          '🛡️ Safer',
+                          '🛡️ Sim: Safer',
                           style: TextStyle(
                             fontSize: 9,
                             fontWeight: FontWeight.w800,

@@ -16,7 +16,9 @@ import '../../models/weather.dart';
 import '../../services/auth/auth_service.dart';
 import '../../services/hazards/hazard_service.dart';
 import '../../services/location/location_service.dart';
+import '../../services/routing/hazard_proximity.dart';
 import '../../services/routing/osrm_service.dart';
+import '../../services/routing/route_community_hazards.dart';
 import '../../services/routing/route_risk_scoring.dart';
 import '../../services/weather/weather_service.dart';
 import '../hazards/hazard_details_sheet.dart';
@@ -135,6 +137,23 @@ class _MapScreenState extends State<MapScreen> {
   RouteStatus _routeStatus = RouteStatus.idle;
   String? _routeError;
   Map<String, RouteRiskAssessment> _riskAssessments = {};
+
+  static const String _invalidRouteGeometryError =
+      'Route geometry contains invalid coordinates; active reports could not be checked.';
+
+  // Route-scoped Community Hazard Warning State (kept separate from map-pan hazards)
+  Map<String, RouteCommunityExposure> _routeCommunityExposures = const {};
+  List<RouteCommunityHazardWarning> _routeHazardWarnings = const [];
+  RouteCommunityHazardStatus _routeHazardStatus =
+      RouteCommunityHazardStatus.idle;
+  String? _routeHazardError;
+  bool _routeHazardsTruncated = false;
+  bool _routeHazardsRadiusCapped = false;
+  bool _routeHazardsLoaded = false;
+  bool _routeHazardsStale = false;
+  bool _userManuallySelectedRoute = false;
+  String? _autoPreferredRouteId;
+  int _routeHazardFetchGeneration = 0;
 
   // Status Strip Data
   String _rainSummary = '0.0 mm · Clear';
@@ -282,6 +301,20 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
+  void _resetRouteCommunityHazardsState() {
+    _routeHazardFetchGeneration++;
+    _routeCommunityExposures = const {};
+    _routeHazardWarnings = const [];
+    _routeHazardStatus = RouteCommunityHazardStatus.idle;
+    _routeHazardError = null;
+    _routeHazardsTruncated = false;
+    _routeHazardsRadiusCapped = false;
+    _routeHazardsLoaded = false;
+    _routeHazardsStale = false;
+    _userManuallySelectedRoute = false;
+    _autoPreferredRouteId = null;
+  }
+
   void _refreshHazardsAfterConfigChange() {
     _hazardFetchDebounce?.cancel();
     _hazardFetchGeneration++;
@@ -292,6 +325,7 @@ class _MapScreenState extends State<MapScreen> {
       _communityHazards = [];
       _lastHazardFetchCenter = null;
       _isLoadingHazards = false;
+      _resetRouteCommunityHazardsState();
     });
     _loadNearbyHazards(_currentMapCenter(), force: true);
   }
@@ -350,10 +384,15 @@ class _MapScreenState extends State<MapScreen> {
       report: report,
       hazardService: _hazardService,
       authService: _authService,
-      onReportUpdated: () => _loadNearbyHazards(
-        _lastHazardFetchCenter ?? _currentMapCenter(),
-        force: true,
-      ),
+      onReportUpdated: () {
+        _loadNearbyHazards(
+          _lastHazardFetchCenter ?? _currentMapCenter(),
+          force: true,
+        );
+        if (_routes.isNotEmpty) {
+          unawaited(_loadHazardsForRoutes(_routes, preserveExisting: true));
+        }
+      },
     );
   }
 
@@ -414,7 +453,145 @@ class _MapScreenState extends State<MapScreen> {
       _routeStatus = RouteStatus.idle;
       _routeError = null;
       _riskAssessments = {};
+      _resetRouteCommunityHazardsState();
     });
+  }
+
+  void _selectRoute(String routeId, {bool fromUser = true}) {
+    if (fromUser) {
+      _userManuallySelectedRoute = true;
+      _autoPreferredRouteId = null;
+    }
+    if (routeId == _selectedRouteId) return;
+    setState(() {
+      _selectedRouteId = routeId;
+      _recomputeRouteCommunityWarnings();
+    });
+  }
+
+  void _recomputeRouteCommunityWarnings() {
+    if (_routes.isEmpty) {
+      _routeHazardWarnings = const [];
+      return;
+    }
+    final activeRoute = _routes.firstWhere(
+      (r) => r.id == _selectedRouteId,
+      orElse: () => _routes.first,
+    );
+    if (!hasValidRouteCoordinates(activeRoute)) {
+      _routeHazardWarnings = const [];
+      _routeHazardsStale = false;
+      _routeHazardStatus = RouteCommunityHazardStatus.error;
+      _routeHazardError = _invalidRouteGeometryError;
+      return;
+    }
+    if (_routeHazardStatus == RouteCommunityHazardStatus.error &&
+        _routeHazardError == _invalidRouteGeometryError &&
+        _routeHazardsLoaded) {
+      _routeHazardStatus = RouteCommunityHazardStatus.loaded;
+      _routeHazardError = null;
+    }
+    _routeHazardWarnings =
+        _routeCommunityExposures[activeRoute.id]?.warnings ?? const [];
+  }
+
+  Future<void> _loadHazardsForRoutes(
+    List<RoadRoute> routes, {
+    bool preserveExisting = false,
+  }) async {
+    final bounds = computeRouteHazardQueryBounds(routes);
+    final generation = ++_routeHazardFetchGeneration;
+    if (bounds == null) {
+      if (!mounted || generation != _routeHazardFetchGeneration) return;
+      setState(() {
+        _routeCommunityExposures = const {};
+        _routeHazardWarnings = const [];
+        _routeHazardStatus = RouteCommunityHazardStatus.error;
+        _routeHazardError = _invalidRouteGeometryError;
+        _routeHazardsTruncated = false;
+        _routeHazardsRadiusCapped = false;
+        _routeHazardsLoaded = false;
+        _routeHazardsStale = false;
+      });
+      return;
+    }
+
+    setState(() {
+      if (!preserveExisting) {
+        _routeCommunityExposures = const {};
+        _routeHazardWarnings = const [];
+        _routeHazardsTruncated = false;
+        _routeHazardsRadiusCapped = false;
+        _routeHazardsLoaded = false;
+        _routeHazardsStale = false;
+      }
+      _routeHazardStatus = RouteCommunityHazardStatus.loading;
+      _routeHazardError = null;
+    });
+
+    try {
+      final reports = await _hazardService.fetchNearbyHazards(
+        latitude: bounds.center.latitude,
+        longitude: bounds.center.longitude,
+        radiusMeters: bounds.radiusMeters,
+        limit: maxRouteHazardQueryLimit,
+      );
+      if (!mounted ||
+          generation != _routeHazardFetchGeneration ||
+          _routes.isEmpty) {
+        return;
+      }
+      final exposures = evaluateAllRoutesCommunityExposure(_routes, reports);
+      setState(() {
+        _routeCommunityExposures = exposures;
+        _routeHazardsTruncated = reports.length >= maxRouteHazardQueryLimit;
+        _routeHazardsRadiusCapped = bounds.wasRadiusCapped;
+        _routeHazardsLoaded = true;
+        _routeHazardStatus = RouteCommunityHazardStatus.loaded;
+        _routeHazardError = null;
+        _routeHazardsStale = false;
+
+        // Auto-prefer strictly lower-exposure evaluated route on initial fresh load only
+        if (!preserveExisting &&
+            !_userManuallySelectedRoute &&
+            _routes.length > 1) {
+          final ranked = rankRoutesByCommunityExposure(_routes, exposures);
+          final best = ranked.first;
+          final bestExposure = exposures[best.id];
+          final currentExposure = exposures[_selectedRouteId];
+          if (best.id != _selectedRouteId &&
+              bestExposure != null &&
+              bestExposure.isEvaluated &&
+              currentExposure != null &&
+              currentExposure.isEvaluated &&
+              bestExposure.exposureScore < currentExposure.exposureScore) {
+            _selectedRouteId = best.id;
+            _autoPreferredRouteId = best.id;
+          }
+        }
+
+        _recomputeRouteCommunityWarnings();
+      });
+    } catch (err) {
+      if (!mounted ||
+          generation != _routeHazardFetchGeneration ||
+          _routes.isEmpty) {
+        return;
+      }
+      final message = err is HazardApiException
+          ? err.message
+          : 'Unable to check active community reports for this route.';
+      setState(() {
+        _routeHazardStatus = RouteCommunityHazardStatus.error;
+        _routeHazardError = message;
+        if (preserveExisting && _routeHazardWarnings.isNotEmpty) {
+          _routeHazardsStale = true;
+        } else {
+          _routeHazardWarnings = const [];
+          _routeHazardsStale = false;
+        }
+      });
+    }
   }
 
   void _updateRiskAssessments() {
@@ -527,7 +704,7 @@ class _MapScreenState extends State<MapScreen> {
         camera: _mapController.camera,
       );
       if (tappedRouteId != null && tappedRouteId != _selectedRouteId) {
-        setState(() => _selectedRouteId = tappedRouteId);
+        _selectRoute(tappedRouteId);
       }
       return; // Non-destructive tap: NEVER clear existing routes on accidental map taps!
     }
@@ -598,11 +775,13 @@ class _MapScreenState extends State<MapScreen> {
           _routes = results;
           _selectedRouteId = results.first.id;
           _routeStatus = RouteStatus.success;
+          _userManuallySelectedRoute = false;
+          _autoPreferredRouteId = null;
         });
         _updateRiskAssessments();
 
         // Fit map bounds to encompass the new route coordinates
-        if (results.first.coordinates.isNotEmpty) {
+        if (hasValidRouteCoordinates(results.first)) {
           final bounds = LatLngBounds.fromPoints(results.first.coordinates);
           _mapController.fitCamera(
             CameraFit.bounds(
@@ -619,6 +798,9 @@ class _MapScreenState extends State<MapScreen> {
 
         // Collapse to show compact route summary card over map
         _collapsePlanner();
+
+        // Fetch active community reports covering planned routes (non-blocking)
+        unawaited(_loadHazardsForRoutes(results));
       }
     } catch (err) {
       if (mounted) {
@@ -627,6 +809,7 @@ class _MapScreenState extends State<MapScreen> {
           _selectedRouteId = null;
           _routeStatus = RouteStatus.error;
           _routeError = err.toString();
+          _resetRouteCommunityHazardsState();
         });
       }
     }
@@ -647,6 +830,128 @@ class _MapScreenState extends State<MapScreen> {
         });
         widget.onDataRefreshed?.call(rain, alerts);
       },
+    );
+  }
+
+  HazardSeverity _highestWarningSeverity() {
+    if (_routeHazardWarnings.any(
+      (w) => w.report.severity == HazardSeverity.high,
+    )) {
+      return HazardSeverity.high;
+    }
+    if (_routeHazardWarnings.any(
+      (w) => w.report.severity == HazardSeverity.medium,
+    )) {
+      return HazardSeverity.medium;
+    }
+    return HazardSeverity.low;
+  }
+
+  Color _warningBannerColor(HazardSeverity severity) {
+    switch (severity) {
+      case HazardSeverity.high:
+        return AppColors.riskHigh;
+      case HazardSeverity.medium:
+        return AppColors.riskModerate;
+      case HazardSeverity.low:
+        return AppColors.riskLow;
+    }
+  }
+
+  Widget _buildRouteCommunityHazardBanner() {
+    if (_routeHazardWarnings.isEmpty ||
+        _routeHazardStatus == RouteCommunityHazardStatus.idle) {
+      return const SizedBox.shrink();
+    }
+
+    final highest = _highestWarningSeverity();
+    final color = _routeHazardsStale
+        ? AppColors.amberText
+        : _warningBannerColor(highest);
+    final isSingle = _routeHazardWarnings.length == 1;
+    final first = _routeHazardWarnings.first;
+    final thresholdText = formatDistance(defaultProximityThresholdMeters);
+    final staleTag = _routeHazardsStale ? ' (stale)' : '';
+    final primaryText = isSingle
+        ? '${first.report.hazardType.displayName} (${first.report.severity.displayName})$staleTag'
+        : '${_routeHazardWarnings.length} active reports within $thresholdText$staleTag';
+    final secondaryText = isSingle
+        ? '~${formatDistance(first.distanceMeters)} from route'
+        : 'Highest severity: ${highest.displayName}';
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            if (isSingle) {
+              _openCommunityHazardDetails(first.report);
+            } else {
+              _expandPlanner();
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: color),
+              boxShadow: const [
+                BoxShadow(
+                  color: AppColors.shadowDark,
+                  blurRadius: 6,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, size: 16, color: color),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        primaryText,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textPrimary,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        secondaryText,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textSecondary,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  isSingle ? 'Details' : 'View',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -708,6 +1013,7 @@ class _MapScreenState extends State<MapScreen> {
     final activeScenario = getDemoScenario(_selectedScenarioId);
     final currentHazards = activeScenario.hazards;
     final topInset = MediaQuery.of(context).padding.top;
+    final renderableRoutes = _routes.where(hasValidRouteCoordinates).toList();
 
     return Scaffold(
       extendBodyBehindAppBar: true,
@@ -732,16 +1038,16 @@ class _MapScreenState extends State<MapScreen> {
 
               // Route Polylines
               RoutePolylineLayer(
-                routes: _routes,
+                routes: renderableRoutes,
                 selectedRouteId: _selectedRouteId,
               ),
 
               // Route Duration Callout Badges (on-map pills)
-              if (_routes.length > 1)
+              if (renderableRoutes.length > 1)
                 RouteCalloutBadgesLayer(
-                  routes: _routes,
+                  routes: renderableRoutes,
                   selectedRouteId: _selectedRouteId,
-                  onSelectRoute: (id) => setState(() => _selectedRouteId = id),
+                  onSelectRoute: _selectRoute,
                   riskAssessments: _riskAssessments,
                 ),
 
@@ -854,10 +1160,11 @@ class _MapScreenState extends State<MapScreen> {
                       RouteBubblesBar(
                         routes: _routes,
                         selectedRouteId: _selectedRouteId,
-                        onSelectRoute: (id) =>
-                            setState(() => _selectedRouteId = id),
+                        onSelectRoute: _selectRoute,
                         riskAssessments: _riskAssessments,
+                        communityExposures: _routeCommunityExposures,
                       ),
+                      _buildRouteCommunityHazardBanner(),
                     ],
 
                     // Coordinated Map-picking banner
@@ -1030,13 +1337,29 @@ class _MapScreenState extends State<MapScreen> {
                             isIdentical: _isIdentical,
                             routes: _routes,
                             selectedRouteId: _selectedRouteId,
-                            onSelectRoute: (id) =>
-                                setState(() => _selectedRouteId = id),
+                            onSelectRoute: _selectRoute,
                             routeStatus: _routeStatus,
                             routeError: _routeError,
                             onPlanRoute: _handlePlanRoute,
                             onClearRoute: _clearExistingRoute,
                             riskAssessments: _riskAssessments,
+                            communityExposures: _routeCommunityExposures,
+                            autoPreferredRouteId: _autoPreferredRouteId,
+                            communityHazardWarnings: _routeHazardWarnings,
+                            communityHazardStatus: _routeHazardStatus,
+                            communityHazardsTruncated: _routeHazardsTruncated,
+                            communityHazardsRadiusCapped:
+                                _routeHazardsRadiusCapped,
+                            communityHazardsStale: _routeHazardsStale,
+                            communityHazardError: _routeHazardError,
+                            onSelectCommunityHazard:
+                                _openCommunityHazardDetails,
+                            onRetryCommunityHazards: () => unawaited(
+                              _loadHazardsForRoutes(
+                                _routes,
+                                preserveExisting: _routeHazardWarnings.isNotEmpty,
+                              ),
+                            ),
                             selectedScenarioId: _selectedScenarioId,
                             onSelectScenario: (scenarioId) {
                               setState(() => _selectedScenarioId = scenarioId);

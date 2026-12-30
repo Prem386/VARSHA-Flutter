@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/constants/app_colors.dart';
 import '../../models/risk_assessment.dart';
 import '../../models/route.dart';
+import '../../services/routing/route_community_hazards.dart';
 import 'route_risk_card.dart';
 
 class RouteComparisonView extends StatelessWidget {
@@ -10,6 +11,9 @@ class RouteComparisonView extends StatelessWidget {
   final ValueChanged<String> onSelectRoute;
   final VoidCallback onClearRoute;
   final Map<String, RouteRiskAssessment>? riskAssessments;
+  final Map<String, RouteCommunityExposure>? communityExposures;
+  final String? autoPreferredRouteId;
+  final bool communityHazardsStale;
 
   const RouteComparisonView({
     super.key,
@@ -18,6 +22,9 @@ class RouteComparisonView extends StatelessWidget {
     required this.onSelectRoute,
     required this.onClearRoute,
     this.riskAssessments,
+    this.communityExposures,
+    this.autoPreferredRouteId,
+    this.communityHazardsStale = false,
   });
 
   @override
@@ -200,7 +207,7 @@ class RouteComparisonView extends StatelessWidget {
                   runSpacing: 4,
                   children: [
                     if (isSafer)
-                      _buildTradeoffBadge('🛡️ Recommended / Safer', AppColors.riskNone),
+                      _buildTradeoffBadge('🛡️ Simulated: Safer', AppColors.riskNone),
                     if (isFastest)
                       _buildTradeoffBadge('⚡ Fastest Estimate', AppColors.amberText),
                     if (isShortest)
@@ -221,7 +228,13 @@ class RouteComparisonView extends StatelessWidget {
                   ],
                 ),
 
-                // Risk Assessment Display
+                // Community Exposure Display (independent from simulated risk)
+                _buildCommunityExposureBox(
+                  r.id,
+                  communityExposures?[r.id],
+                ),
+
+                // Simulated Risk Assessment Display
                 RouteRiskCard(assessment: riskAssessments?[r.id]),
 
                 // Select Button
@@ -297,6 +310,159 @@ class RouteComparisonView extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildCommunityExposureBox(
+    String routeId,
+    RouteCommunityExposure? exposure,
+  ) {
+    final isEvaluated = exposure != null && exposure.isEvaluated;
+    final hasReports = isEvaluated && exposure.hasCommunityReports;
+    final isAutoPreferred =
+        autoPreferredRouteId != null && autoPreferredRouteId == routeId;
+
+    final Color borderColor = !isEvaluated
+        ? AppColors.borderSubtle
+        : hasReports
+            ? (exposure.directHitCount > 0 || exposure.highSeverityCount > 0
+                ? AppColors.riskHigh.withAlpha(110)
+                : AppColors.amber.withAlpha(140))
+            : AppColors.borderSubtle;
+
+    final String summaryText;
+    if (!isEvaluated) {
+      summaryText = 'Community exposure unavailable';
+    } else if (!hasReports) {
+      summaryText = 'No community reports detected';
+    } else if (exposure.warnings.length == 1) {
+      summaryText = '1 community report nearby';
+    } else {
+      summaryText = '${exposure.warnings.length} community reports nearby';
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: AppColors.background,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Community exposure',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+              ),
+              if (communityHazardsStale && isEvaluated)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surface,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: AppColors.amber),
+                  ),
+                  child: const Text(
+                    'Stale',
+                    style: TextStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.amberText,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            summaryText,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: hasReports ? AppColors.textPrimary : AppColors.textSecondary,
+            ),
+          ),
+          if (isEvaluated && exposure.directHitCount > 0) ...[
+            const SizedBox(height: 3),
+            Text(
+              '${exposure.directHitCount == 1 ? '1 report' : '${exposure.directHitCount} reports'} on or very close to route (within ${formatDistance(directHitDistanceMeters)})',
+              style: const TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: AppColors.riskHigh,
+              ),
+            ),
+          ],
+          if (hasReports) ...[
+            const SizedBox(height: 3),
+            Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              children: [
+                Text(
+                  'Nearest: ~${formatDistance(exposure.warnings.first.distanceMeters)}',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+                if (exposure.highSeverityCount > 0)
+                  Text(
+                    '${exposure.highSeverityCount} high severity',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.riskHigh,
+                    ),
+                  ),
+              ],
+            ),
+          ] else if (isEvaluated) ...[
+            const SizedBox(height: 2),
+            const Text(
+              'Does not guarantee hazard-free roads; conditions may be unreported.',
+              style: TextStyle(fontSize: 10, color: AppColors.textMuted),
+            ),
+          ],
+          if (isAutoPreferred) ...[
+            const SizedBox(height: 5),
+            const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.info_outline,
+                  size: 13,
+                  color: AppColors.routePrimary,
+                ),
+                SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    'Preferred due to lower reported community-hazard exposure.',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.routePrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 

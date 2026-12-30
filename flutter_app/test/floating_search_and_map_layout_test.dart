@@ -532,7 +532,7 @@ void main() {
       // Route metrics displayed in collapsed card
       expect(find.text('24 mins'), findsOneWidget);
       expect(find.text('(14.2 km)'), findsOneWidget);
-      expect(find.text('Low (18)'), findsOneWidget);
+      expect(find.text('Sim: Low (18)'), findsOneWidget);
       expect(find.byTooltip('Expand route details'), findsOneWidget);
     });
 
