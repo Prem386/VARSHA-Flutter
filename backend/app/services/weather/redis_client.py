@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 DAILY_QUOTA_COOLDOWN_KEY = "weather:cooldown:daily_quota"
 RATE_LIMIT_COOLDOWN_KEY = "weather:cooldown:rate_limit"
+OPEN_METEO_DAILY_CALLS_KEY_PREFIX = "weather:metrics:open_meteo_calls"
+OPEN_METEO_DAILY_CALLS_TTL_SECONDS = 172_800  # 48 hours
 # Redis EX internally converts to milliseconds as signed int64.
 _MAX_REDIS_EX_SECONDS = 9_223_372_036_854_775
 
@@ -56,6 +58,15 @@ redis.call("set", KEYS[1], ARGV[1], "EX", new_ttl)
 return 1
 """
 
+# Atomic daily request counter: increments and ensures TTL is set on creation or missing TTL
+_INCR_DAILY_COUNTER_LUA = """
+local count = redis.call("INCR", KEYS[1])
+if count == 1 or redis.call("TTL", KEYS[1]) == -1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
+
 
 class WeatherRedisClient:
     """Centralized asynchronous Redis client for VARSHA weather service."""
@@ -69,6 +80,35 @@ class WeatherRedisClient:
     def snapshot_key(cell_id: str) -> str:
         """Construct canonical Redis key for a geographic cell weather snapshot."""
         return f"weather:rainfall:{cell_id}"
+
+    @staticmethod
+    def daily_calls_key(now: Optional[datetime] = None) -> str:
+        """Construct UTC-dated Redis key for daily outbound Open-Meteo call count."""
+        ts = now or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+        return f"{OPEN_METEO_DAILY_CALLS_KEY_PREFIX}:{ts.strftime('%Y-%m-%d')}"
+
+    async def increment_daily_open_meteo_calls(
+        self,
+        now: Optional[datetime] = None,
+        ttl_seconds: int = OPEN_METEO_DAILY_CALLS_TTL_SECONDS,
+    ) -> Optional[int]:
+        """Atomically increment UTC daily Open-Meteo call counter. Never raises or disables cache."""
+        if not self.is_available or self._client is None:
+            return None
+
+        key = self.daily_calls_key(now)
+        try:
+            count = await self._client.eval(
+                _INCR_DAILY_COUNTER_LUA, 1, key, ttl_seconds
+            )
+            return int(count)
+        except (RedisError, ValueError, TypeError) as exc:
+            logger.warning("Failed to increment daily Open-Meteo counter '%s': %s", key, type(exc).__name__)
+            return None
 
     async def init_pool(self, redis_url: Optional[str] = None) -> None:
         """Initialize connection pool from configured REDIS_URL."""

@@ -312,6 +312,57 @@ async def get_active_global_cooldown(
     return None
 
 
+def extract_rate_limit_headers(response: Optional[httpx.Response]) -> Dict[str, str]:
+    """Return only rate-limit headers actually present on an HTTP response."""
+    if response is None:
+        return {}
+    matched: Dict[str, str] = {}
+    for name, value in response.headers.items():
+        lower = name.lower()
+        if (
+            lower == "retry-after"
+            or lower.startswith("ratelimit")
+            or lower.startswith("x-ratelimit")
+            or lower.startswith("x-rate-limit")
+        ):
+            matched[lower] = value
+    return matched
+
+
+def log_open_meteo_attempt(
+    *,
+    cell_id: Optional[str],
+    now_utc: datetime,
+    daily_calls: Optional[int],
+    status_code: Optional[int],
+    success: bool,
+    rate_limited: bool,
+    retry_after: Optional[str] = None,
+    rate_limit_headers: Optional[Dict[str, str]] = None,
+) -> None:
+    """Emit one structured log entry per actual outbound Open-Meteo HTTP attempt."""
+    ts_iso = (
+        now_utc.replace(tzinfo=timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(timezone.utc)
+    ).isoformat()
+    parts = [
+        f"ts={ts_iso}",
+        f"cell={cell_id or 'unknown'}",
+        f"daily_calls={daily_calls if daily_calls is not None else 'unavailable'}",
+        f"status={status_code if status_code is not None else 'none'}",
+        f"success={success}",
+        f"rate_limited={rate_limited}",
+    ]
+    if rate_limited:
+        if retry_after is not None:
+            parts.append(f"retry_after={retry_after!r}")
+        if rate_limit_headers:
+            parts.append(f"rate_limit_headers={rate_limit_headers}")
+    msg = "[OPEN_METEO_CALL] " + " ".join(parts)
+    logger.info(msg)
+
+
 async def register_429_cooldown(
     cache: "OpenMeteoCache",
     cache_key: str,
@@ -319,18 +370,18 @@ async def register_429_cooldown(
     raw_text: str,
     now_utc: datetime,
     safe_err: str,
+    daily_call_count: Optional[int] = None,
 ) -> float:
     """Activate daily-quota or generic rate-limit cooldown in Redis and local cache.
 
     Returns the activated cooldown duration in seconds.
     """
+    rl_headers = extract_rate_limit_headers(response)
+    retry_after_header = rl_headers.get("retry-after")
+    count_label = daily_call_count if daily_call_count is not None else "unavailable"
     is_daily_limit = "daily api request limit exceeded" in raw_text.lower()
     if is_daily_limit:
         cooldown = calculate_daily_quota_cooldown_seconds(now_utc)
-        logger.warning(
-            "Daily quota cooldown activated for Open-Meteo: remaining_seconds=%.1f",
-            cooldown,
-        )
         cache.set_failure(
             cache_key, safe_err, failed_at=now_utc, cooldown_seconds=cooldown
         )
@@ -341,21 +392,26 @@ async def register_429_cooldown(
             cooldown_seconds=cooldown,
             entry=cache._failures.get(cache_key),
         )
+        redis_stored = False
         if weather_redis_client.is_available:
-            await weather_redis_client.set_daily_quota_cooldown(cooldown, safe_err)
+            redis_stored = await weather_redis_client.set_daily_quota_cooldown(
+                cooldown, safe_err
+            )
+        logger.warning(
+            "Daily quota cooldown activated for Open-Meteo: remaining_seconds=%.1f daily_calls=%s retry_after=%r rate_limit_headers=%s redis_stored=%s",
+            cooldown,
+            count_label,
+            retry_after_header,
+            rl_headers or None,
+            redis_stored,
+        )
         return cooldown
 
-    retry_after_header = response.headers.get("Retry-After") if response is not None else None
     global_cooldown = parse_retry_after_seconds(
         retry_after_header, now=now_utc, default_seconds=float(cache.failure_cooldown_seconds)
     )
     # Preserve per-key cooldown_seconds=None when no Retry-After header is sent (defaults to 60s).
     per_key_cooldown = global_cooldown if retry_after_header is not None else None
-    logger.info(
-        "Rate-limit cooldown activated for Open-Meteo: cooldown_seconds=%.1f retry_after=%r",
-        global_cooldown,
-        retry_after_header,
-    )
     cache.set_failure(
         cache_key, safe_err, failed_at=now_utc, cooldown_seconds=per_key_cooldown
     )
@@ -366,8 +422,19 @@ async def register_429_cooldown(
         cooldown_seconds=global_cooldown,
         entry=cache._failures.get(cache_key),
     )
+    redis_stored = False
     if weather_redis_client.is_available:
-        await weather_redis_client.set_rate_limit_cooldown(global_cooldown, safe_err)
+        redis_stored = await weather_redis_client.set_rate_limit_cooldown(
+            global_cooldown, safe_err
+        )
+    logger.info(
+        "Rate-limit cooldown activated for Open-Meteo: cooldown_seconds=%.1f daily_calls=%s retry_after=%r rate_limit_headers=%s redis_stored=%s",
+        global_cooldown,
+        count_label,
+        retry_after_header,
+        rl_headers or None,
+        redis_stored,
+    )
     return global_cooldown
 
 
@@ -967,12 +1034,25 @@ class OpenMeteoProvider:
                 should_close = True
 
             now_utc = datetime.now(timezone.utc)
+            daily_calls: Optional[int] = None
+            cell_id_for_log = cell.cell_id if cell is not None else None
             try:
                 params = self.build_query_params(latitude, longitude, hours)
                 headers = {"User-Agent": "VARSHA-Mobility-Safety/0.1"}
+                daily_calls = await weather_redis_client.increment_daily_open_meteo_calls(
+                    now=now_utc
+                )
                 logger.info("Actual Open-Meteo HTTP request initiated: %s", endpoint_url)
                 resp = await client.get(self.base_url, params=params, headers=headers)
                 resp.raise_for_status()
+                log_open_meteo_attempt(
+                    cell_id=cell_id_for_log,
+                    now_utc=now_utc,
+                    daily_calls=daily_calls,
+                    status_code=resp.status_code,
+                    success=True,
+                    rate_limited=False,
+                )
 
                 raw_json = resp.json()
                 parsed = parse_open_meteo_response(
@@ -1003,6 +1083,17 @@ class OpenMeteoProvider:
                 except Exception:
                     raw_text = ""
                 body = raw_text[:200]
+                rl_headers = extract_rate_limit_headers(resp)
+                log_open_meteo_attempt(
+                    cell_id=cell_id_for_log,
+                    now_utc=now_utc,
+                    daily_calls=daily_calls,
+                    status_code=status_code or None,
+                    success=False,
+                    rate_limited=status_code == 429,
+                    retry_after=rl_headers.get("retry-after"),
+                    rate_limit_headers=rl_headers or None,
+                )
                 logger.warning(
                     "Open-Meteo HTTP error: status=%s reason=%s body=%s",
                     status_code,
@@ -1022,6 +1113,7 @@ class OpenMeteoProvider:
                         raw_text=raw_text,
                         now_utc=now_utc,
                         safe_err=safe_err,
+                        daily_call_count=daily_calls,
                     )
                 else:
                     self.cache.set_failure(
@@ -1040,6 +1132,14 @@ class OpenMeteoProvider:
                     endpoint_url, safe_err, latitude, longitude
                 )
             except Exception as exc:
+                log_open_meteo_attempt(
+                    cell_id=cell_id_for_log,
+                    now_utc=now_utc,
+                    daily_calls=daily_calls,
+                    status_code=None,
+                    success=False,
+                    rate_limited=False,
+                )
                 safe_err = f"Upstream forecast request failed: {type(exc).__name__}"
                 logger.warning("Open-Meteo fetch error: %s", exc)
                 self.cache.set_failure(cache_key, safe_err, failed_at=now_utc)

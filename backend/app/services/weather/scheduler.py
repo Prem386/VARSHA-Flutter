@@ -28,7 +28,9 @@ from app.db.client import db_client
 from app.schemas.rainfall import RainfallResponse
 from app.services.weather.grid import PilotCell, get_all_cells
 from app.services.weather.open_meteo import (
+    extract_rate_limit_headers,
     get_active_global_cooldown,
+    log_open_meteo_attempt,
     open_meteo_provider,
     parse_open_meteo_response,
     register_429_cooldown,
@@ -346,14 +348,26 @@ class WeatherScheduler:
             client = httpx.AsyncClient(timeout=open_meteo_provider.timeout_seconds)
             should_close = True
 
+        daily_calls: Optional[int] = None
         try:
             params = open_meteo_provider.build_query_params(
                 cell.latitude, cell.longitude, forecast_hours
             )
             headers = {"User-Agent": "VARSHA-Scheduled-Ingestion/0.1"}
+            daily_calls = await weather_redis_client.increment_daily_open_meteo_calls(
+                now=now_utc
+            )
             logger.info("Scheduled refresh: Fetching Open-Meteo for cell '%s' (%s, %s)", cell.cell_id, cell.latitude, cell.longitude)
             resp = await client.get(open_meteo_provider.base_url, params=params, headers=headers)
             resp.raise_for_status()
+            log_open_meteo_attempt(
+                cell_id=cell.cell_id,
+                now_utc=now_utc,
+                daily_calls=daily_calls,
+                status_code=resp.status_code,
+                success=True,
+                rate_limited=False,
+            )
 
             raw_json = resp.json()
             parsed = parse_open_meteo_response(
@@ -399,6 +413,17 @@ class WeatherScheduler:
             except Exception:
                 full_text = ""
             logged_body = full_text[:200]
+            rl_headers = extract_rate_limit_headers(resp)
+            log_open_meteo_attempt(
+                cell_id=cell.cell_id,
+                now_utc=now_utc,
+                daily_calls=daily_calls,
+                status_code=status_code or None,
+                success=False,
+                rate_limited=status_code == 429,
+                retry_after=rl_headers.get("retry-after"),
+                rate_limit_headers=rl_headers or None,
+            )
             safe_err = f"Upstream forecast request failed: HTTP {status_code}"
             logger.warning(
                 "Scheduled refresh HTTP error for cell '%s': status=%s body=%s",
@@ -415,6 +440,7 @@ class WeatherScheduler:
                     raw_text=full_text,
                     now_utc=now_utc,
                     safe_err=safe_err,
+                    daily_call_count=daily_calls,
                 )
                 return None, True
             open_meteo_provider.cache.set_failure(
@@ -424,6 +450,14 @@ class WeatherScheduler:
             return None, False
 
         except Exception as exc:
+            log_open_meteo_attempt(
+                cell_id=cell.cell_id,
+                now_utc=now_utc,
+                daily_calls=daily_calls,
+                status_code=None,
+                success=False,
+                rate_limited=False,
+            )
             safe_err = f"Upstream forecast request failed: {type(exc).__name__}"
             logger.warning("Scheduled refresh error for cell '%s': %s", cell.cell_id, type(exc).__name__)
             open_meteo_provider.cache.set_failure(cache_key, safe_err, failed_at=now_utc)
