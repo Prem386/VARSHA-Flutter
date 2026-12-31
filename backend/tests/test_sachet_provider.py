@@ -181,3 +181,130 @@ def test_spatial_filtering_with_polygon_and_unresolved() -> None:
     # In Pune bbox: neither matches
     matched_pune = filter_alerts_by_bbox(all_alerts, pune_bbox)
     assert len(matched_pune) == 0
+
+
+@pytest.mark.anyio
+async def test_provider_html_dispatch_accept_header_and_cap_resilience() -> None:
+    """HTML listing dispatches to HTML parser, sends XML Accept header, and skips broken CAP items."""
+    html_text = _read_fixture("rss_html_sample.html")
+    cap_text = _read_fixture("cap_alert_sample.xml")
+    captured_accept: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "rss_india.xml" in url_str:
+            captured_accept.append(request.headers.get("accept", ""))
+            return httpx.Response(
+                200,
+                text=html_text,
+                headers={"content-type": "text/html;charset=UTF-8"},
+            )
+        if "TEST-HTML-002" in url_str:
+            return httpx.Response(200, text="<alert><broken")
+        return httpx.Response(
+            200,
+            text=cap_text,
+            headers={"content-type": "text/xml;charset=UTF-8"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = SachetAlertProvider(
+            feed_url="https://sachet.ndma.gov.in/cap_public_website/rss/rss_india.xml",
+            max_alerts_per_fetch=5,
+        )
+        alerts, status = await provider.fetch_alerts(client=client)
+
+        assert captured_accept == ["application/rss+xml, application/xml, text/xml"]
+        assert status.status == "ok"
+        assert status.is_cached is False
+        assert status.is_stale is False
+        assert len(alerts) == 1
+        assert alerts[0].identifier == "TEST-ALERT-001"
+
+
+@pytest.mark.anyio
+async def test_provider_html_body_detection_and_max_alerts_limit() -> None:
+    """Detects HTML by body signature even without text/html header and enforces max_alerts_per_fetch."""
+    html_text = _read_fixture("rss_html_sample.html")
+    cap_text = _read_fixture("cap_alert_sample.xml")
+    cap_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cap_calls
+        if "rss_india.xml" in str(request.url):
+            return httpx.Response(
+                200,
+                text=html_text,
+                headers={"content-type": "text/plain"},
+            )
+        cap_calls += 1
+        return httpx.Response(200, text=cap_text)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = SachetAlertProvider(
+            feed_url="https://sachet.ndma.gov.in/cap_public_website/rss/rss_india.xml",
+            max_alerts_per_fetch=1,
+        )
+        alerts, status = await provider.fetch_alerts(client=client)
+
+        assert status.status == "ok"
+        assert cap_calls == 1
+        assert len(alerts) == 1
+
+
+@pytest.mark.anyio
+async def test_provider_unexpected_html_without_links_cold_start_and_stale_fallback() -> None:
+    """Non-feed HTML error page returns controlled message on cold start and stale fallback."""
+    rss_text = _read_fixture("rss_sample.xml")
+    cap_text = _read_fixture("cap_alert_sample.xml")
+    error_html = "<html><head><META charset='utf-8'></head><body>502 Bad Gateway</body></html>"
+
+    # Cold start
+    def cold_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=error_html,
+            headers={"content-type": "text/html;charset=UTF-8"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cold_handler)) as client:
+        provider = SachetAlertProvider(cache_ttl_seconds=60)
+        alerts, status = await provider.fetch_alerts(client=client)
+
+        assert status.status == "unavailable"
+        assert alerts == []
+        assert status.error_message == (
+            "Upstream feed returned unexpected HTML without CAP alert links"
+        )
+
+    # Stale cache fallback
+    return_error_html = False
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        if return_error_html:
+            return httpx.Response(
+                200,
+                text=error_html,
+                headers={"content-type": "text/html;charset=UTF-8"},
+            )
+        if "rss" in str(request.url):
+            return httpx.Response(200, text=rss_text)
+        return httpx.Response(200, text=cap_text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fallback_handler)) as client:
+        provider = SachetAlertProvider(cache_ttl_seconds=0)
+        alerts, status = await provider.fetch_alerts(client=client)
+        assert status.status == "ok"
+        assert len(alerts) == 2
+
+        return_error_html = True
+        stale_alerts, stale_status = await provider.fetch_alerts(client=client)
+        assert stale_status.status == "degraded"
+        assert stale_status.is_cached is True
+        assert stale_status.is_stale is True
+        assert len(stale_alerts) == 2
+        assert stale_status.error_message == (
+            "Upstream feed returned unexpected HTML without CAP alert links"
+        )

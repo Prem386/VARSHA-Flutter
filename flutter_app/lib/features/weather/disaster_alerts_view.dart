@@ -38,6 +38,14 @@ class _DisasterAlertsViewState extends State<DisasterAlertsView> {
     }
   }
 
+  String _formatAlertsError(String raw) {
+    if (raw.startsWith('Upstream feed request failed:') ||
+        raw.startsWith('Upstream feed returned unexpected')) {
+      return 'Disaster alerts are temporarily unavailable. Please try again later.';
+    }
+    return raw;
+  }
+
   @override
   Widget build(BuildContext context) {
     final alerts = widget.alerts;
@@ -65,7 +73,11 @@ class _DisasterAlertsViewState extends State<DisasterAlertsView> {
         if (widget.alertsError != null || isAlertsUnavailable)
           _buildErrorCard(
             'Alerts feed unavailable',
-            widget.alertsError ?? alerts?.provider.errorMessage ?? 'Official alerts provider unavailable',
+            _formatAlertsError(
+              widget.alertsError ??
+                  alerts?.provider.errorMessage ??
+                  'Official alerts provider unavailable',
+            ),
           )
         else if (widget.isLoading && alerts == null)
           const Padding(

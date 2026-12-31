@@ -2,7 +2,11 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import pytest
-from app.services.alerts.sachet import parse_cap_xml, parse_sachet_rss
+from app.services.alerts.sachet import (
+    parse_cap_xml,
+    parse_sachet_html,
+    parse_sachet_rss,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "sachet"
 
@@ -44,6 +48,60 @@ def test_parse_sachet_rss_empty_string() -> None:
     """Test empty string returns empty list."""
     assert parse_sachet_rss("") == []
     assert parse_sachet_rss("   ") == []
+
+
+def test_parse_sachet_html_extracts_valid_cap_links_and_filters_noise() -> None:
+    """HTML listing with unclosed tags extracts only valid deduplicated CAP links in order."""
+    html_content = _read_fixture("rss_html_sample.html")
+    items = parse_sachet_html(
+        html_content,
+        base_url="https://sachet.ndma.gov.in/cap_public_website/rss/rss_india.xml",
+    )
+
+    assert len(items) == 2
+    assert items[0] == {
+        "title": "Heavy Rainfall Warning for Thane",
+        "link": "https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=TEST-HTML-001",
+        "description": None,
+        "pub_date": None,
+        "guid": "TEST-HTML-001",
+    }
+    assert items[1] == {
+        "title": "High Wave Watch for Raigad",
+        "link": "https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=TEST-HTML-002",
+        "description": None,
+        "pub_date": None,
+        "guid": "TEST-HTML-002",
+    }
+
+
+def test_parse_sachet_html_relative_and_absolute_paths() -> None:
+    """Supports root-relative and absolute official FetchXMLFile links."""
+    html = (
+        '<html><head><META charset="utf-8"><link href="feed.css"></head><body>'
+        '<a href="/cap_public_website/FetchXMLFile?identifier=REL_01">  Rel   Alert </a><br>'
+        '<a href="https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=ABS-02">Abs Alert</a>'
+        "</body></html>"
+    )
+    items = parse_sachet_html(html)
+    assert [it["guid"] for it in items] == ["REL_01", "ABS-02"]
+    assert items[0]["title"] == "Rel Alert"
+    assert items[0]["link"] == (
+        "https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=REL_01"
+    )
+
+
+def test_parse_sachet_html_empty_and_no_links() -> None:
+    """Empty HTML or non-feed HTML page returns empty list safely."""
+    assert parse_sachet_html("") == []
+    assert parse_sachet_html("<html><body><h1>Error</h1></body></html>") == []
+
+
+def test_parse_sachet_rss_still_rejects_html() -> None:
+    """Strict XML RSS parser must continue rejecting malformed HTML."""
+    html_content = _read_fixture("rss_html_sample.html")
+    with pytest.raises(ValueError, match="Malformed RSS XML"):
+        parse_sachet_rss(html_content)
 
 
 FIXED_RETRIEVAL_TIME = datetime(2026, 10, 23, 16, 0, 0, tzinfo=timezone.utc)

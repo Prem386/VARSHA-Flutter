@@ -7,9 +7,12 @@ in-memory TTL cache with stale-data fallback.
 import asyncio
 import email.utils
 import logging
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from html.parser import HTMLParser
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx
 
@@ -18,6 +21,14 @@ from app.schemas.alerts import AlertGeocode, NormalizedAlert, ProviderStatus
 from app.schemas.common import BoundingBox, Coordinate
 
 logger = logging.getLogger(__name__)
+
+_SACHET_HOST = "sachet.ndma.gov.in"
+_SACHET_CAP_PATH = "/cap_public_website/FetchXMLFile"
+_CAP_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class SachetFeedFormatError(ValueError):
+    """Raised when an upstream SACHET HTML response contains no valid CAP alert links."""
 
 
 def _strip_tag(tag: str) -> str:
@@ -110,6 +121,110 @@ def parse_sachet_rss(xml_content: str) -> List[Dict[str, Any]]:
                     "guid": guid,
                 }
             )
+
+    return items
+
+
+class _SachetHtmlLinkParser(HTMLParser):
+    """Extracts <a> href/text pairs from SACHET HTML-rendered RSS pages."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: List[Tuple[str, str]] = []
+        self._in_anchor = False
+        self._href: Optional[str] = None
+        self._text_parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag.lower() == "a":
+            self._in_anchor = True
+            self._href = dict(attrs).get("href")
+            self._text_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_anchor:
+            self._text_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._in_anchor:
+            href = (self._href or "").strip()
+            title = " ".join("".join(self._text_parts).split())
+            self.links.append((href, title))
+            self._in_anchor = False
+            self._href = None
+            self._text_parts = []
+
+
+def _extract_valid_cap_link(href: str, base_url: str) -> Optional[Tuple[str, str]]:
+    """Return (identifier, canonical_url) for official SACHET FetchXMLFile links only."""
+    if not href:
+        return None
+    resolved = urljoin(base_url, href)
+    parsed = urlparse(resolved)
+
+    if parsed.scheme.lower() != "https":
+        return None
+    if (parsed.hostname or "").lower() != _SACHET_HOST:
+        return None
+    if parsed.port not in (None, 443):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path != _SACHET_CAP_PATH:
+        return None
+
+    id_values = parse_qs(parsed.query, keep_blank_values=True).get("identifier", [])
+    if len(id_values) != 1:
+        return None
+    identifier = id_values[0].strip()
+    if not identifier or not _CAP_IDENTIFIER_RE.fullmatch(identifier):
+        return None
+
+    canonical = (
+        f"https://{_SACHET_HOST}{_SACHET_CAP_PATH}?identifier={quote(identifier, safe='')}"
+    )
+    return identifier, canonical
+
+
+def _is_html_response(content_type: str, body: str) -> bool:
+    """Detect HTML responses via Content-Type or leading HTML document signature."""
+    if "text/html" in content_type.lower():
+        return True
+    prefix = body.lstrip()[:15].lower()
+    return prefix.startswith("<!doctype html") or prefix.startswith("<html")
+
+
+def parse_sachet_html(
+    html_content: str,
+    base_url: str = settings.SACHET_FEED_URL,
+) -> List[Dict[str, Any]]:
+    """Extract CAP XML alert descriptors from SACHET's HTML-rendered RSS listing."""
+    if not html_content or not html_content.strip():
+        return []
+
+    parser = _SachetHtmlLinkParser()
+    parser.feed(html_content)
+    parser.close()
+
+    items: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for href, title in parser.links:
+        extracted = _extract_valid_cap_link(href, base_url)
+        if extracted is None:
+            continue
+        identifier, canonical_url = extracted
+        if identifier in seen_ids:
+            continue
+        seen_ids.add(identifier)
+        items.append(
+            {
+                "title": title,
+                "link": canonical_url,
+                "description": None,
+                "pub_date": None,
+                "guid": identifier,
+            }
+        )
 
     return items
 
@@ -443,7 +558,11 @@ class SachetAlertProvider:
                 feed_url=self.feed_url,
             )
         except Exception as exc:
-            safe_err = f"Upstream feed request failed: {type(exc).__name__}"
+            safe_err = (
+                str(exc)
+                if isinstance(exc, SachetFeedFormatError)
+                else f"Upstream feed request failed: {type(exc).__name__}"
+            )
             logger.warning("SACHET fetch failure: %s", exc)
 
             # Check if stale cached data is available to serve degraded
@@ -474,12 +593,23 @@ class SachetAlertProvider:
                 await client.aclose()
 
     async def _fetch_from_upstream(self, client: httpx.AsyncClient) -> List[NormalizedAlert]:
-        """Fetch RSS feed and bounded CAP XML alerts from upstream."""
-        headers = {"User-Agent": "VARSHA-Mobility-Safety/0.1"}
+        """Fetch RSS/HTML alert listing and bounded CAP XML alerts from upstream."""
+        headers = {
+            "User-Agent": "VARSHA-Mobility-Safety/0.1",
+            "Accept": "application/rss+xml, application/xml, text/xml",
+        }
         resp = await client.get(self.feed_url, headers=headers)
         resp.raise_for_status()
 
-        items = parse_sachet_rss(resp.text)
+        content_type = resp.headers.get("content-type") or ""
+        if _is_html_response(content_type, resp.text):
+            items = parse_sachet_html(resp.text, base_url=self.feed_url)
+            if not items:
+                raise SachetFeedFormatError(
+                    "Upstream feed returned unexpected HTML without CAP alert links"
+                )
+        else:
+            items = parse_sachet_rss(resp.text)
         if not items:
             return []
 
